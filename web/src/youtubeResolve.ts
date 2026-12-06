@@ -1,4 +1,4 @@
-import { parseYouTubeId } from "../../src/shared/youtube";
+import { parseYouTubeId } from "../../shared/youtube";
 import { api } from "./api";
 
 export async function resolveYouTubeId(videoSrc: string | null, searchQuery: string): Promise<string | null> {

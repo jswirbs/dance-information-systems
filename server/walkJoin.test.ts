@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { EntityType } from "../src/shared/types.js";
+import type { EntityType } from "../shared/types.js";
 import { alignInteriorStops, joinWalks, type Walk } from "./walkJoin.js";
 
 function node(type: EntityType, id: number) {

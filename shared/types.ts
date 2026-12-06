@@ -163,6 +163,14 @@ export type AboutRun =
   | ({ kind: "mention" } & AboutMention)
   | { kind: "url"; href: string; text: string };
 
+export type ReleaseEdition = {
+  id: number;
+  country: string | null;
+  formatSummary: string[];
+  label: string | null;
+  main: boolean;
+};
+
 export type EntityDetail = {
   type: EntityType;
   id: number;
@@ -197,6 +205,9 @@ export type EntityDetail = {
   creditedArtists: CreditedArtist[];
   /** Profile, or release notes when there is no profile, with Discogs tags turned into mentions. */
   about: AboutRun[] | null;
+  /** Pressing shown in the panel. For a release this is the Discogs release id, which matches `id` for the main pressing. */
+  editionId: number | null;
+  editions: ReleaseEdition[];
 };
 
 export type ImageResult = {

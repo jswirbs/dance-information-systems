@@ -1,4 +1,4 @@
-import type { SiteId } from "../../src/shared/siteLinks";
+import type { SiteId } from "../../shared/siteLinks";
 import applemusic from "simple-icons/icons/applemusic.svg?raw";
 import audiomack from "simple-icons/icons/audiomack.svg?raw";
 import bandcamp from "simple-icons/icons/bandcamp.svg?raw";

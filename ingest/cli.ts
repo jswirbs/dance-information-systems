@@ -1,6 +1,6 @@
 import { readdirSync } from "node:fs";
 import path from "node:path";
-import { closeDriver } from "../src/db.js";
+import { closeDriver } from "../shared/db.js";
 import { ingestFiles, type IngestStage } from "./load.js";
 
 const fixture = process.argv.includes("--fixture");

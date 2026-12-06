@@ -1,12 +1,12 @@
-import { asNumber, asString, withSession } from "../src/db.js";
+import { asNumber, asString, withSession } from "../shared/db.js";
 import {
   discogsKeys,
   emptyDiscogsLookup,
   linkDiscogsText,
   type DiscogsKeys,
   type DiscogsLookup,
-} from "../src/shared/discogsText.js";
-import type { AboutRun, EntityType } from "../src/shared/types.js";
+} from "../shared/discogsText.js";
+import type { AboutRun, EntityType } from "../shared/types.js";
 import { neoLabel } from "./cypher.js";
 
 export async function aboutFromDiscogs(source: string | null): Promise<AboutRun[] | null> {
@@ -91,9 +91,6 @@ async function fillMasters(into: Map<number, { id: number; name: string }>, ids:
   const records = await run(
     `UNWIND $ids AS id
      MATCH (r:Release {masterId: id})
-     WITH id, r
-     ORDER BY id, CASE WHEN r.isMainRelease = true THEN 0 ELSE 1 END, r.discogsId
-     WITH id, head(collect(r)) AS r
      RETURN id, r.discogsId AS releaseId, r.title AS name`,
     { ids },
   );

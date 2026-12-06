@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { youtubeSearchUrl } from "../src/shared/youtube.js";
+import { youtubeSearchUrl } from "../shared/youtube.js";
 
 const CACHE_PATH = path.join(process.cwd(), ".cache", "youtube-search.json");
 const TIMEOUT_MS = 25_000;

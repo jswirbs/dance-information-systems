@@ -10,5 +10,5 @@
     "types": ["node"],
     "noEmit": true
   },
-  "include": ["ingest/**/*.ts", "server/**/*.ts", "src/**/*.ts"]
+  "include": ["ingest/**/*.ts", "server/**/*.ts", "shared/**/*.ts"]
 }

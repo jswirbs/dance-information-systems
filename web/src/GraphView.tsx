@@ -3,8 +3,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import ForceGraph2D, { type ForceGraphMethods } from "react-force-graph-2d";
 import { ThinkingOrb } from "thinking-orbs";
 import { orbGravity } from "./cursor";
-import { MAX_NODE_CAP, MIN_NODE_CAP } from "../../src/shared/constants";
-import type { EntityType, GraphLink, GraphNode, GraphPayload } from "../../src/shared/types";
+import { MAX_NODE_CAP, MIN_NODE_CAP } from "../../shared/constants";
+import type { EntityType, GraphLink, GraphNode, GraphPayload } from "../../shared/types";
 import { EntityPlayButton } from "./EntityPlay";
 import { PATH_SOURCE, usePlayer } from "./player";
 import { Popover } from "./Popover";

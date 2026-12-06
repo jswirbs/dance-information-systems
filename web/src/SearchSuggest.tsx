@@ -1,4 +1,4 @@
-import type { SearchHit } from "../../src/shared/types";
+import type { SearchHit } from "../../shared/types";
 import { Thumb } from "./ui";
 
 export function SearchSuggest({ hits, onPick }: { hits: SearchHit[]; onPick: (hit: SearchHit) => void }) {

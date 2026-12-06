@@ -9,7 +9,7 @@ import type {
   RelatedRow,
   SearchHit,
   Seed,
-} from "../../src/shared/types";
+} from "../../shared/types";
 
 export class ApiError extends Error {
   constructor(

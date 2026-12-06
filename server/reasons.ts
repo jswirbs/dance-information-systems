@@ -1,4 +1,4 @@
-import type { ReasonPiece } from "../src/shared/types.js";
+import type { ReasonPiece } from "../shared/types.js";
 
 export type NameBridge = {
   id: number;

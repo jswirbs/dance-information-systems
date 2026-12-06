@@ -1,5 +1,5 @@
-import type { Credit, PlaybackRelease, Track, VideoLink } from "../../src/shared/types";
-import { titlesMatch } from "../../src/shared/youtube";
+import type { Credit, PlaybackRelease, Track, VideoLink } from "../../shared/types";
+import { titlesMatch } from "../../shared/youtube";
 import type { Playable, PlayingArtist } from "./player";
 
 export function releaseSource(id: number): string {

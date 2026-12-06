@@ -1,5 +1,5 @@
-import { asNumber, asString, write, withSession } from "../src/db.js";
-import type { EntityType, ImageResult } from "../src/shared/types.js";
+import { asNumber, asString, write, withSession } from "../shared/db.js";
+import type { EntityType, ImageResult } from "../shared/types.js";
 
 const MIN_GAP_MS = 1100;
 let lastCallAt = 0;
@@ -37,7 +37,7 @@ export async function ensureImage(type: EntityType, id: number): Promise<ImageRe
 }
 
 async function readImage(type: EntityType, id: number): Promise<{ imageUrl: string | null; thumbUrl: string | null; imageCount: number } | null> {
-  const label = type === "artist" ? "Artist" : type === "label" ? "Label" : "Release";
+  const label = type === "artist" ? "Artist" : type === "label" ? "Label" : "Edition";
   return withSession(async (session) => {
     const result = await session.run(
       `MATCH (n:${label} {discogsId: $id}) RETURN n.imageUrl AS imageUrl, n.thumbUrl AS thumbUrl, n.imageCount AS imageCount`,
@@ -54,11 +54,17 @@ async function readImage(type: EntityType, id: number): Promise<{ imageUrl: stri
 }
 
 async function storeImage(type: EntityType, id: number, imageUrl: string, thumbUrl: string | null): Promise<void> {
-  const label = type === "artist" ? "Artist" : type === "label" ? "Label" : "Release";
+  const label = type === "artist" ? "Artist" : type === "label" ? "Label" : "Edition";
   await write(async (tx) => {
     await tx.run(
       `MATCH (n:${label} {discogsId: $id}) SET n.imageUrl = $imageUrl, n.thumbUrl = $thumbUrl`,
       { id, imageUrl, thumbUrl },
     );
+    if (type === "release") {
+      await tx.run(
+        `MATCH (r:Release {discogsId: $id}) SET r.imageUrl = $imageUrl, r.thumbUrl = $thumbUrl`,
+        { id, imageUrl, thumbUrl },
+      );
+    }
   });
 }

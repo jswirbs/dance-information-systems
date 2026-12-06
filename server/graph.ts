@@ -1,12 +1,13 @@
-import { asNumber, asString, withSession } from "../src/db.js";
-import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../src/shared/constants.js";
-import type { EntityType, GraphLink, GraphNode, GraphPayload, Seed } from "../src/shared/types.js";
-import { mainReleaseOrder, masterKey, neoLabel } from "./cypher.js";
-import { dedupeAliasSeeds, relatedDetailed } from "./queries.js";
+import { asNumber, asString, withSession } from "../shared/db.js";
+import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../shared/constants.js";
+import type { EntityType, GraphLink, GraphNode, GraphPayload, Seed } from "../shared/types.js";
+import { neoLabel } from "./cypher.js";
+import { dedupeAliasSeeds, relatedDetailed, resolveSeed } from "./queries.js";
 
 /** Neighborhood map: related rows, their bridges, then structural edges. `nodeCap` limits nodes added after the seeds. */
 export async function graphFor(seeds: Seed[], target: EntityType, nodeCap = DEFAULT_NODE_CAP): Promise<GraphPayload> {
   const cap = Math.min(MAX_NODE_CAP, Math.max(MIN_NODE_CAP, Math.round(nodeCap)));
+  seeds = await Promise.all(seeds.map(resolveSeed));
   seeds = await dedupeAliasSeeds(seeds);
   const rows = await relatedDetailed(seeds, target, 12);
   const nodes = new Map<string, GraphNode>();
@@ -84,14 +85,8 @@ async function addStructuralLinks(
          UNWIND people AS credited
          MATCH (credited)-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)<-[:ISSUED]-(l:Label)
          WHERE l.discogsId IN $labelIds
-         WITH shown, l, r, type(c) AS credit
-         ORDER BY CASE WHEN r.discogsId IN $seedReleaseIds THEN 1 ELSE 0 END DESC,
-                  ${mainReleaseOrder("r")}
-         WITH shown, l,
-              ${masterKey("r")} AS masterKey,
-              collect({release: r, credit: credit}) AS items
-         WITH shown, l, head(items) AS chosen, items
-         WITH shown, l, chosen.release AS r, [item IN items WHERE item.release = chosen.release | item.credit] AS credits
+         WITH shown, l, r, collect(DISTINCT type(c)) AS credits
+         ORDER BY CASE WHEN r.discogsId IN $seedReleaseIds THEN 1 ELSE 0 END DESC, coalesce(r.year, 0) DESC
          UNWIND credits AS credit
          RETURN shown.discogsId AS artistId, r.discogsId AS releaseId, r.title AS title, r.year AS year,
                 l.discogsId AS labelId, credit

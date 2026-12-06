@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { firstTitledTrackIndex, playbackProblemMessage, type PlaybackProblem } from "../../src/shared/playback";
-import type { EntityDetail, EntityType, PlaybackPayload, PlaybackRelease } from "../../src/shared/types";
+import { firstTitledTrackIndex, playbackProblemMessage, type PlaybackProblem } from "../../shared/playback";
+import type { EntityDetail, EntityType, PlaybackPayload, PlaybackRelease } from "../../shared/types";
 import { api } from "./api";
 import { PlayToggle } from "./PlayToggle";
 import { warmupYouTube } from "./PathPlayer";
@@ -27,7 +27,7 @@ function rememberPlayback(type: EntityType, id: number, payload: PlaybackPayload
 
 function releaseFromDetail(record: EntityDetail): PlaybackRelease {
   return {
-    id: record.id,
+    id: record.editionId ?? record.id,
     name: record.name,
     tracklist: record.tracklist,
     credits: record.credits,
@@ -49,7 +49,7 @@ export function EntityPlayButton({
   className?: string;
 }) {
   const local = useMemo(() => {
-    if (type !== "release" || record?.type !== "release" || record.id !== id) return null;
+    if (type !== "release" || record?.type !== "release" || (record.id !== id && record.editionId !== id)) return null;
     return { release: releaseFromDetail(record) };
   }, [type, id, record]);
   const [remote, setRemote] = useState<PlaybackPayload | null>(null);

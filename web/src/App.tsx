@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { DEFAULT_NODE_CAP } from "../../src/shared/constants";
-import type { AboutMention, EntityDetail, EntityType, GraphPayload, PathKind, PathPayload, RelatedRow, SearchHit, Seed } from "../../src/shared/types";
+import { DEFAULT_NODE_CAP } from "../../shared/constants";
+import type { AboutMention, EntityDetail, EntityType, GraphPayload, PathKind, PathPayload, RelatedRow, SearchHit, Seed } from "../../shared/types";
 import { ApiError, api } from "./api";
 import { ExplorePanel } from "./ExplorePanel";
 import { GraphView } from "./GraphView";
@@ -8,9 +8,19 @@ import { PathPanel, pathProblemTitle } from "./PathPanel";
 import { PlayerProvider } from "./player";
 import { SearchSuggest } from "./SearchSuggest";
 import { ThemeToggle } from "./theme";
-import { Detail, MissingDetail } from "./ui";
+import { Detail, MissingDetail, type DetailAction } from "./ui";
 
 type Mode = "explore" | "path";
+
+function hitFrom(record: EntityDetail): SearchHit {
+  return {
+    type: record.type,
+    id: record.id,
+    name: record.name,
+    thumbUrl: record.thumbUrl,
+    disambiguator: null,
+  };
+}
 
 export function App() {
   const [mode, setMode] = useState<Mode>("explore");
@@ -235,6 +245,7 @@ export function App() {
       detailRef.current = record;
       setMissing(null);
       setDetail(record);
+      setSelectedId(`${record.type}:${record.id}`);
       if (record.imageCount <= 0 || record.imageUrl || record.thumbUrl) return;
       try {
         const image = await api.image(type, id);
@@ -280,22 +291,30 @@ export function App() {
   const detailIsSeed =
     detail != null && seeds.some((seed) => seed.type === detail.type && seed.id === detail.id);
 
-  function useFromDetail() {
-    if (!detail) return;
-    if (mode === "explore" && detailIsSeed) {
-      setSeeds((current) => current.filter((seed) => !(seed.type === detail.type && seed.id === detail.id)));
-      return;
-    }
-    const hit: SearchHit = {
-      type: detail.type,
-      id: detail.id,
-      name: detail.name,
-      thumbUrl: detail.thumbUrl,
-      disambiguator: null,
-    };
-    if (mode === "explore") void addSeed(hit);
-    else void fillStop(hit);
-  }
+  const detailActions: DetailAction[] | undefined =
+    mode !== "explore" || detail == null
+      ? undefined
+      : detailIsSeed
+        ? [
+            {
+              label: "Remove seed",
+              onClick: () => {
+                setSeeds((current) => current.filter((seed) => !(seed.type === detail.type && seed.id === detail.id)));
+              },
+            },
+          ]
+        : [
+            {
+              label: "Add seed",
+              onClick: () => {
+                void addSeed(hitFrom(detail));
+              },
+            },
+            {
+              label: seeds.length > 1 ? "Replace seeds" : "Replace seed",
+              onClick: () => replaceSeed(hitFrom(detail)),
+            },
+          ];
 
   function replaceSeed(hit: SearchHit) {
     setQuery("");
@@ -304,17 +323,6 @@ export function App() {
       current.length === 1 && current[0].type === hit.type && current[0].id === hit.id ? current : [hit],
     );
     void openDetail(hit.type, hit.id);
-  }
-
-  function replaceFromDetail() {
-    if (!detail) return;
-    replaceSeed({
-      type: detail.type,
-      id: detail.id,
-      name: detail.name,
-      thumbUrl: detail.thumbUrl,
-      disambiguator: null,
-    });
   }
 
   const pathGraph: GraphPayload | null = pathPayload ? { nodes: pathPayload.nodes, links: pathPayload.links } : null;
@@ -422,12 +430,7 @@ export function App() {
           {detail && (
             <Detail
               record={detail}
-              useLabel={mode === "explore" ? (detailIsSeed ? "Remove seed" : "Add seed") : null}
-              replaceLabel={
-                mode === "explore" && !detailIsSeed ? (seeds.length > 1 ? "Replace seeds" : "Replace seed") : null
-              }
-              onUse={useFromDetail}
-              onReplace={replaceFromDetail}
+              actions={detailActions}
               onOpen={(type, id) => void openDetail(type, id)}
               onMention={openMention}
             />

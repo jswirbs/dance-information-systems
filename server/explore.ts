@@ -1,5 +1,5 @@
-import { closeDriver } from "../src/db.js";
-import type { EntityType } from "../src/shared/types.js";
+import { closeDriver } from "../shared/db.js";
+import type { EntityType } from "../shared/types.js";
 import { related, search } from "./queries.js";
 
 const args = process.argv.slice(2);

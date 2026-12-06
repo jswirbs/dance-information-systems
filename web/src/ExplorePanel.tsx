@@ -1,4 +1,4 @@
-import type { EntityType, RelatedRow, SearchHit } from "../../src/shared/types";
+import type { EntityType, RelatedRow, SearchHit } from "../../shared/types";
 import { Ellipsis } from "./ellipsis";
 import { HoverTip, useDelayedTip } from "./tooltip";
 import { ScrollList, Thumb } from "./ui";

@@ -1,7 +1,7 @@
-import { asNumber, asString, withSession } from "../src/db.js";
+import { asNumber, asString, withSession } from "../shared/db.js";
 import { parseJson } from "./cypher.js";
-import type { Credit, EntityType, GraphLinkKind, PathTrack, Track, VideoLink } from "../src/shared/types.js";
-import { parseYouTubeId, titlesMatch } from "../src/shared/youtube.js";
+import type { Credit, EntityType, GraphLinkKind, PathTrack, Track, VideoLink } from "../shared/types.js";
+import { parseYouTubeId, titlesMatch } from "../shared/youtube.js";
 import { closureIds } from "./queries.js";
 
 const CREDIT_KINDS = new Set<GraphLinkKind>(["PRIMARY_ON", "APPEARS_ON", "REMIXED"]);
@@ -11,6 +11,8 @@ type WalkLink = { source: WalkNode; target: WalkNode; kind: GraphLinkKind };
 
 type ReleaseAudio = {
   id: number;
+  albumId: number;
+  main: boolean;
   title: string;
   tracklist: Track[];
   credits: Credit[];
@@ -20,7 +22,7 @@ type ReleaseAudio = {
 export async function tracksForWalk(nodes: WalkNode[], links: WalkLink[]): Promise<PathTrack[]> {
   const releaseIds = [...new Set(nodes.filter((node) => node.type === "release").map((node) => node.id))];
   if (releaseIds.length === 0) return [];
-  const releases = await loadReleases(releaseIds);
+  const releases = await loadEditions(releaseIds);
   const cliques = new Map<number, Set<number>>();
   const tracks: PathTrack[] = [];
   for (let index = 0; index < links.length; index += 1) {
@@ -28,13 +30,9 @@ export async function tracksForWalk(nodes: WalkNode[], links: WalkLink[]): Promi
     if (!CREDIT_KINDS.has(link.kind)) continue;
     const ends = creditEnds(link);
     if (!ends) continue;
-    const release = releases.get(ends.release.id);
+    const clique = await cliqueFor(ends.artist.id, cliques);
+    const release = pickEdition(releases.get(ends.release.id) ?? [], clique, link.kind);
     if (!release) continue;
-    let clique = cliques.get(ends.artist.id);
-    if (!clique) {
-      clique = new Set(await closureIds({ type: "artist", id: ends.artist.id }));
-      cliques.set(ends.artist.id, clique);
-    }
     const picked = pickTrack(release, clique, link.kind);
     if (!picked) continue;
     tracks.push({
@@ -60,28 +58,66 @@ function creditEnds(link: WalkLink): { artist: WalkNode; release: WalkNode } | n
   return null;
 }
 
-async function loadReleases(ids: number[]): Promise<Map<number, ReleaseAudio>> {
+async function loadEditions(ids: number[]): Promise<Map<number, ReleaseAudio[]>> {
   const records = await withSession(async (session) => {
     const result = await session.run(
-      `MATCH (r:Release) WHERE r.discogsId IN $ids
-       RETURN r.discogsId AS id, coalesce(r.title, "") AS title, r.tracklist AS tracklist, r.credits AS credits, r.videos AS videos`,
+      `MATCH (e:Edition)-[:OF]->(r:Release)
+       WHERE r.discogsId IN $ids
+       RETURN r.discogsId AS albumId, e.discogsId AS id, e.discogsId = r.discogsId AS main,
+              coalesce(e.title, "") AS title, e.tracklist AS tracklist, e.credits AS credits, e.videos AS videos`,
       { ids },
     );
     return result.records;
   });
-  const map = new Map<number, ReleaseAudio>();
+  const map = new Map<number, ReleaseAudio[]>();
   for (const record of records) {
+    const albumId = asNumber(record.get("albumId"));
     const id = asNumber(record.get("id"));
-    if (id == null) continue;
-    map.set(id, {
+    if (albumId == null || id == null) continue;
+    const edition: ReleaseAudio = {
       id,
+      albumId,
+      main: record.get("main") === true,
       title: asString(record.get("title")) ?? "",
       tracklist: parseJson(record.get("tracklist"), []),
       credits: parseJson(record.get("credits"), []),
       videos: parseJson(record.get("videos"), []),
-    });
+    };
+    const list = map.get(albumId) ?? [];
+    list.push(edition);
+    map.set(albumId, list);
   }
   return map;
+}
+
+async function cliqueFor(artistId: number, cliques: Map<number, Set<number>>): Promise<Set<number>> {
+  const existing = cliques.get(artistId);
+  if (existing) return existing;
+  const clique = new Set(await closureIds({ type: "artist", id: artistId }));
+  cliques.set(artistId, clique);
+  return clique;
+}
+
+function pickEdition(editions: ReleaseAudio[], clique: Set<number>, hopKind: GraphLinkKind): ReleaseAudio | null {
+  if (editions.length === 0) return null;
+  const carrying = editions.filter((edition) => editionCarries(edition, clique, hopKind));
+  const pool = carrying.length > 0 ? carrying : editions;
+  return [...pool].sort((a, b) => Number(b.main) - Number(a.main) || a.id - b.id)[0] ?? null;
+}
+
+function editionCarries(edition: ReleaseAudio, clique: Set<number>, hopKind: GraphLinkKind): boolean {
+  if (clique.size === 0) return edition.main;
+  const credits = edition.credits.filter((credit) => clique.has(credit.id));
+  if (hopKind === "REMIXED") return credits.some((credit) => /\bremix\b/i.test(credit.role));
+  if (hopKind === "PRIMARY_ON") {
+    return (
+      credits.some((credit) => credit.scope === "release" && (credit.role === "Main" || credit.role === "Primary")) ||
+      edition.tracklist.some((track) => track.artists.some((artist) => clique.has(artist.id)))
+    );
+  }
+  return (
+    credits.length > 0 || edition.tracklist.some((track) => track.artists.some((artist) => clique.has(artist.id)))
+  );
 }
 
 function pickTrack(release: ReleaseAudio, clique: Set<number>, hopKind: GraphLinkKind | null): Track | null {

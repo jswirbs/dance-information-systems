@@ -1,4 +1,4 @@
-import type { EntityType, GraphLinkKind } from "../src/shared/types.js";
+import type { EntityType, GraphLinkKind } from "../shared/types.js";
 
 /**
  * Join shortest-path segments into one walk.

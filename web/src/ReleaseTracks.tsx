@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo } from "react";
-import { playbackProblemMessage } from "../../src/shared/playback";
-import type { EntityDetail, EntityType } from "../../src/shared/types";
+import { playbackProblemMessage } from "../../shared/playback";
+import type { EntityDetail, EntityType } from "../../shared/types";
 import { PlayToggle } from "./PlayToggle";
 import { warmupYouTube } from "./PathPlayer";
 import { playablesFromRelease, releaseSource } from "./queue";

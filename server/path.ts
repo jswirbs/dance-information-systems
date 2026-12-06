@@ -1,5 +1,5 @@
-import { asNumber, asString, asStrings, withSession } from "../src/db.js";
-import { PATH_MAX_HOPS, PATH_RANDOM_MIN } from "../src/shared/constants.js";
+import { asNumber, asString, asStrings, withSession } from "../shared/db.js";
+import { PATH_MAX_HOPS, PATH_RANDOM_MIN } from "../shared/constants.js";
 import type {
   EntityType,
   GraphLink,
@@ -9,17 +9,17 @@ import type {
   PathPayload,
   RelatedRow,
   Seed,
-} from "../src/shared/types.js";
+} from "../shared/types.js";
 import { neoLabel } from "./cypher.js";
 import { tracksForWalk } from "./pathTracks.js";
-import { closureIds, lookupName } from "./queries.js";
+import { closureIds, lookupName, resolveSeed } from "./queries.js";
 import { alignInteriorStops, joinWalks, type Walk } from "./walkJoin.js";
 
 const RELS = "ISSUED|PRIMARY_ON|APPEARS_ON|REMIXED|ALIAS_OF|SUBLABEL_OF|MEMBER_OF";
 
 export class PathRequestError extends Error {
   constructor(
-    readonly code: "same_clique" | "need_stops",
+    readonly code: "same_clique" | "same_release" | "need_stops",
     message: string,
   ) {
     super(message);
@@ -56,12 +56,13 @@ const RANDOM_ATTEMPTS = 4;
  */
 export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now(), avoid?: string): Promise<PathPayload> {
   if (stops.length < 2) throw new PathRequestError("need_stops", "at least two stops are required");
+  stops = await Promise.all(stops.map(resolveSeed));
   const closures = await Promise.all(stops.map((stop) => closureIds(stop)));
   for (let i = 0; i < stops.length; i += 1) {
     for (let j = i + 1; j < stops.length; j += 1) {
-      if (stops[i]!.type === stops[j]!.type && closures[i]!.some((id) => closures[j]!.includes(id))) {
-        throw new PathRequestError("same_clique", "stops share an alias clique");
-      }
+      if (stops[i]!.type !== stops[j]!.type || !closures[i]!.some((id) => closures[j]!.includes(id))) continue;
+      if (stops[i]!.type === "release") throw new PathRequestError("same_release", "stops are the same release");
+      throw new PathRequestError("same_clique", "stops share an alias clique");
     }
   }
 
@@ -119,39 +120,227 @@ function emptyPath(): PathPayload {
 
 async function shortestPair(from: Seed, to: Seed): Promise<CatalogWalk | null> {
   const [startIds, endIds] = await Promise.all([closureIds(from), closureIds(to)]);
+  const [starts, ends] = await Promise.all([
+    describeIds(from.type, startIds),
+    describeIds(to.type, endIds),
+  ]);
+  if (starts.length === 0 || ends.length === 0) return null;
+  return bidirectionalShortest(starts, ends);
+}
+
+type SearchSide = {
+  depth: Map<string, number>;
+  parent: Map<string, string | null>;
+  hop: Map<string, { kind: GraphLinkKind; startId: number | null }>;
+  nodes: Map<string, WalkNode>;
+  frontier: string[];
+};
+
+type SearchEdge = { from: string; to: WalkNode; kind: GraphLinkKind; startId: number | null; blocked: boolean };
+
+function searchSide(roots: WalkNode[]): SearchSide {
+  const side: SearchSide = { depth: new Map(), parent: new Map(), hop: new Map(), nodes: new Map(), frontier: [] };
+  for (const node of roots) {
+    const key = keyOf(node);
+    if (side.depth.has(key)) continue;
+    side.depth.set(key, 0);
+    side.parent.set(key, null);
+    side.nodes.set(key, node);
+    side.frontier.push(key);
+  }
+  return side;
+}
+
+/** Reconstruct one shortest meeting of the two searches. Exported for the unit test. */
+export function traceMeet(
+  meet: string,
+  stepFrom: string,
+  towardStart: Map<string, string | null>,
+  towardEnd: Map<string, string | null>,
+): string[] | null {
+  const left: string[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = stepFrom;
+  while (cursor != null) {
+    if (seen.has(cursor)) return null;
+    seen.add(cursor);
+    left.push(cursor);
+    if (!towardStart.has(cursor)) return null;
+    cursor = towardStart.get(cursor) ?? null;
+  }
+  left.reverse();
+  const right: string[] = [];
+  cursor = meet;
+  while (cursor != null) {
+    if (seen.has(cursor)) return null;
+    seen.add(cursor);
+    right.push(cursor);
+    if (!towardEnd.has(cursor)) return null;
+    cursor = towardEnd.get(cursor) ?? null;
+  }
+  return [...left, ...right];
+}
+
+async function bidirectionalShortest(starts: WalkNode[], ends: WalkNode[]): Promise<CatalogWalk | null> {
+  const start = searchSide(starts);
+  const goal = searchSide(ends);
+  for (const key of start.depth.keys()) if (goal.depth.has(key)) return null;
+  while (start.frontier.length > 0 || goal.frontier.length > 0) {
+    const fromStart = goal.frontier.length === 0 || (start.frontier.length > 0 && start.frontier.length <= goal.frontier.length);
+    const side = fromStart ? start : goal;
+    const other = fromStart ? goal : start;
+    const layer = side.frontier.splice(0, side.frontier.length);
+    const found = await expandLayer(layer, side, other, fromStart);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function expandLayer(layer: string[], side: SearchSide, other: SearchSide, fromStart: boolean): Promise<CatalogWalk | null> {
+  const incoming = new Map<string, SearchEdge>();
+  for (let offset = 0; offset < layer.length; offset += 400) {
+    const rows = await searchNeighbors(layer.slice(offset, offset + 400));
+    for (const row of rows) {
+      if (!side.depth.has(row.from)) continue;
+      const toKey = keyOf(row.to);
+      if (side.depth.has(toKey)) continue;
+      const current = incoming.get(toKey);
+      if (!current || kindRank(row.kind) > kindRank(current.kind)) incoming.set(toKey, row);
+    }
+  }
+  let best: { hops: number; meet: string; from: string; kind: GraphLinkKind; startId: number | null } | null = null;
+  let otherMin = PATH_MAX_HOPS;
+  for (const depth of other.depth.values()) if (depth < otherMin) otherMin = depth;
+  for (const [toKey, edge] of incoming) {
+    const nextDepth = (side.depth.get(edge.from) ?? 0) + 1;
+    const otherDepth = other.depth.get(toKey);
+    if (otherDepth != null) {
+      const hops = nextDepth + otherDepth;
+      if (hops > 0 && hops <= PATH_MAX_HOPS && (best == null || hops < best.hops)) {
+        best = { hops, meet: toKey, from: edge.from, kind: edge.kind, startId: edge.startId };
+      }
+      continue;
+    }
+    if (edge.blocked || nextDepth + otherMin > PATH_MAX_HOPS) continue;
+    side.depth.set(toKey, nextDepth);
+    side.parent.set(toKey, edge.from);
+    side.hop.set(toKey, { kind: edge.kind, startId: edge.startId });
+    side.nodes.set(toKey, edge.to);
+    side.frontier.push(toKey);
+  }
+  if (!best) return null;
+  const startSide = fromStart ? side : other;
+  const endSide = fromStart ? other : side;
+  const keys = fromStart
+    ? traceMeet(best.meet, best.from, startSide.parent, endSide.parent)
+    : traceMeet(best.from, best.meet, startSide.parent, endSide.parent);
+  if (!keys || keys.length < 2) return null;
+  return walkFromSearch(keys, startSide, endSide, best);
+}
+
+function walkFromSearch(
+  keys: string[],
+  startSide: SearchSide,
+  endSide: SearchSide,
+  bridge: { from: string; meet: string; kind: GraphLinkKind; startId: number | null },
+): CatalogWalk | null {
+  const nodes: WalkNode[] = [];
+  const links: CatalogWalk["links"] = [];
+  for (const key of keys) {
+    const node = startSide.nodes.get(key) ?? endSide.nodes.get(key);
+    if (!node) return null;
+    nodes.push(node);
+  }
+  for (let index = 0; index < keys.length - 1; index += 1) {
+    const from = keys[index]!;
+    const to = keys[index + 1]!;
+    const hop =
+      startSide.parent.get(to) === from
+        ? startSide.hop.get(to)
+        : endSide.parent.get(from) === to
+          ? endSide.hop.get(from)
+          : from === bridge.from && to === bridge.meet
+            ? bridge
+            : to === bridge.from && from === bridge.meet
+              ? bridge
+              : null;
+    if (!hop) return null;
+    const source = nodes[index]!;
+    const target = nodes[index + 1]!;
+    links.push({ source, target, kind: hop.kind, startId: hop.startId });
+  }
+  return { nodes, links };
+}
+
+function nodeFrom(type: EntityType, id: number, record: { get(key: string): unknown }): WalkNode {
+  return {
+    type,
+    id,
+    name: asString(record.get("name")) ?? "",
+    thumbUrl: asString(record.get("thumbUrl")),
+    year: asNumber(record.get("year")),
+    country: asString(record.get("country")),
+    genres: asStrings(record.get("genres")),
+    styles: asStrings(record.get("styles")),
+  };
+}
+
+async function describeIds(type: EntityType, ids: number[]): Promise<WalkNode[]> {
   const records = await withSession(async (session) => {
     const result = await session.run(
-      `MATCH (start:${neoLabel(from.type)})
-       WHERE start.discogsId IN $startIds
-       MATCH (end:${neoLabel(to.type)})
-       WHERE end.discogsId IN $endIds AND start <> end
-       MATCH p = SHORTEST 1 (start)
-         ((n)-[:${RELS}]-(m)
-           WHERE m = end OR (coalesce(m.bridge, false) = false AND coalesce(m.denied, false) = false)
-         ){1,${PATH_MAX_HOPS}}
-         (end)
-       WITH p, length(p) AS hops
-       ORDER BY hops ASC
-       LIMIT 1
-       RETURN [node IN nodes(p) | {
-         labels: labels(node),
-         id: node.discogsId,
-         name: coalesce(node.name, node.title),
-         thumbUrl: node.thumbUrl,
-         year: node.year,
-         country: node.country,
-         genres: node.genres,
-         styles: node.styles
-       }] AS nodes,
-       [rel IN relationships(p) | { kind: type(rel), start: startNode(rel).discogsId }] AS kinds`,
-      { startIds, endIds },
+      `MATCH (n:${neoLabel(type)}) WHERE n.discogsId IN $ids
+       RETURN n.discogsId AS id, coalesce(n.name, n.title, "") AS name, n.thumbUrl AS thumbUrl,
+              n.year AS year, n.country AS country, n.genres AS genres, n.styles AS styles`,
+      { ids },
+    );
+    return result.records;
+  });
+  return records.flatMap((record) => {
+    const id = asNumber(record.get("id"));
+    if (id == null) return [];
+    return [nodeFrom(type, id, record)];
+  });
+}
+
+async function searchNeighbors(keys: string[]): Promise<SearchEdge[]> {
+  const ids = keys.map((key) => {
+    const [type, id] = key.split(":");
+    return { type, id: Number(id) };
+  });
+  const records = await withSession(async (session) => {
+    const result = await session.run(
+      `UNWIND $ids AS src
+       MATCH (n)
+       WHERE n.discogsId = src.id
+         AND ((src.type = "artist" AND n:Artist) OR (src.type = "label" AND n:Label) OR (src.type = "release" AND n:Release))
+       MATCH (n)-[rel:${RELS}]-(m)
+       WHERE m <> n AND (m:Artist OR m:Label OR m:Release)
+       RETURN src.type AS srcType, src.id AS srcId,
+              labels(m) AS labels, m.discogsId AS id, coalesce(m.name, m.title, "") AS name,
+              m.thumbUrl AS thumbUrl, m.year AS year, m.country AS country, m.genres AS genres, m.styles AS styles,
+              coalesce(m.bridge, false) AS bridge, coalesce(m.denied, false) AS denied,
+              type(rel) AS kind, startNode(rel).discogsId AS startId`,
+      { ids },
       { timeout: 20_000 },
     );
     return result.records;
   });
-  const record = records[0];
-  if (!record) return null;
-  return walkFrom(record.get("nodes"), record.get("kinds"));
+  return records.flatMap((record) => {
+    const srcId = asNumber(record.get("srcId"));
+    const id = asNumber(record.get("id"));
+    const type = typeFromLabels(record.get("labels"));
+    const srcType = asString(record.get("srcType"));
+    if (srcId == null || id == null || !type || !srcType) return [];
+    return [
+      {
+        from: `${srcType}:${srcId}`,
+        to: nodeFrom(type, id, record),
+        kind: record.get("kind") as GraphLinkKind,
+        startId: asNumber(record.get("startId")),
+        blocked: record.get("bridge") === true || record.get("denied") === true,
+      },
+    ];
+  });
 }
 
 const CORRIDOR_POOL = 40;
@@ -236,6 +425,7 @@ async function neighborPool(hosts: WalkNode[]): Promise<SeenEdge[]> {
            WITH n
            MATCH (n)-[rel:${RELS}]-(m)
            WHERE m <> n
+             AND (m:Artist OR m:Label OR m:Release)
              AND coalesce(m.bridge, false) = false
              AND coalesce(m.denied, false) = false
            RETURN m, type(rel) AS kind, startNode(rel).discogsId AS startId
@@ -513,19 +703,6 @@ async function describe(seed: Seed): Promise<WalkNode> {
   };
 }
 
-function walkFrom(rawNodes: unknown, rawKinds: unknown): CatalogWalk | null {
-  if (!Array.isArray(rawNodes) || !Array.isArray(rawKinds)) return null;
-  const nodes = rawNodes.map(nodeFromProps).filter((node): node is WalkNode => node != null);
-  if (nodes.length < 2 || rawKinds.length !== nodes.length - 1) return null;
-  const links: WalkLink[] = [];
-  for (let i = 0; i < rawKinds.length; i += 1) {
-    const hop = hopFromRaw(rawKinds[i]);
-    if (!hop) return null;
-    links.push({ source: nodes[i]!, target: nodes[i + 1]!, kind: hop.kind, startId: hop.startId });
-  }
-  return { nodes, links };
-}
-
 function nodeFromProps(value: unknown): WalkNode | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
@@ -551,18 +728,6 @@ function typeFromLabels(value: unknown): EntityType | null {
   if (labels.includes("Label")) return "label";
   if (labels.includes("Release")) return "release";
   return null;
-}
-
-function hopFromRaw(value: unknown): { kind: GraphLinkKind; startId: number | null } | null {
-  if (typeof value === "string") {
-    const kind = asLinkKind(value);
-    return kind ? { kind, startId: null } : null;
-  }
-  if (!value || typeof value !== "object") return null;
-  const row = value as Record<string, unknown>;
-  const kind = asLinkKind(row.kind);
-  if (!kind) return null;
-  return { kind, startId: asNumber(row.start) };
 }
 
 function asLinkKind(value: unknown): GraphLinkKind | null {

@@ -633,6 +633,39 @@ main {
 }
 .fact-value { min-width: 0; }
 .fact-value .aka-wrap { display: block; }
+.other-versions {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  min-width: 0;
+  margin: 0;
+}
+.other-versions .versions-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  text-decoration: none;
+}
+.other-versions .versions-toggle > span { text-decoration: underline; }
+.versions-arrow {
+  width: 0.8em;
+  height: 0.8em;
+  display: block;
+  flex: none;
+  transform: rotate(0deg);
+}
+.versions-toggle[aria-expanded="true"] .versions-arrow { transform: rotate(180deg); }
+@media (prefers-reduced-motion: no-preference) {
+  .versions-arrow { transition: transform 240ms ease; }
+}
+.other-versions .edition-line {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
 
 .blurb { white-space: pre-wrap; }
 .blurb a { color: inherit; overflow-wrap: anywhere; }

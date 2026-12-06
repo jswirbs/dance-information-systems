@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent } from "react";
-import { PATH_MAX_HOPS } from "../../src/shared/constants";
-import { playbackProblemMessage } from "../../src/shared/playback";
-import type { EntityType, PathKind, PathPayload, PathTrack, SearchHit } from "../../src/shared/types";
+import { PATH_MAX_HOPS } from "../../shared/constants";
+import { playbackProblemMessage } from "../../shared/playback";
+import type { EntityType, PathKind, PathPayload, PathTrack, SearchHit } from "../../shared/types";
 import { api } from "./api";
 import { PlayToggle } from "./PlayToggle";
 import { warmupYouTube } from "./PathPlayer";

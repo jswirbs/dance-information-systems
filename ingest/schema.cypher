@@ -16,6 +16,12 @@ FOR (n:Label) ON (n.name);
 CREATE INDEX release_master_id IF NOT EXISTS
 FOR (n:Release) ON (n.masterId);
 
+CREATE CONSTRAINT edition_discogs_id IF NOT EXISTS
+FOR (n:Edition) REQUIRE n.discogsId IS UNIQUE;
+
+CREATE INDEX edition_master_id IF NOT EXISTS
+FOR (n:Edition) ON (n.masterId);
+
 CREATE FULLTEXT INDEX artistSearch IF NOT EXISTS
 FOR (n:Artist) ON EACH [n.name, n.realname, n.nameVariations];
 

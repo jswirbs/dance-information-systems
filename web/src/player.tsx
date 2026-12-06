@@ -1,5 +1,5 @@
 import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { EntityType } from "../../src/shared/types";
+import type { EntityType } from "../../shared/types";
 import { YouTubePlayer } from "./PathPlayer";
 import { resolveYouTubeId } from "./youtubeResolve";
 

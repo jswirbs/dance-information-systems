@@ -1,8 +1,8 @@
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../src/shared/constants.js";
-import type { EntityType, PathKind, Seed } from "../src/shared/types.js";
+import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../shared/constants.js";
+import type { EntityType, PathKind, Seed } from "../shared/types.js";
 import { graphFor } from "./graph.js";
 import { ensureImage } from "./images.js";
 import { catalogPath, isQueryTimeout, PathRequestError } from "./path.js";

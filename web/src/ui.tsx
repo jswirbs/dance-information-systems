@@ -1,8 +1,8 @@
 import { ImageGeneration, type ImageGenerationHandle } from "img-fx";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { discogsMentionUrl } from "../../src/shared/discogsText";
-import { profileLinks, type ProfileLink } from "../../src/shared/siteLinks";
-import type { AboutMention, AboutRun, AliasRef, Credit, EntityDetail, EntityType, IssuedLabel } from "../../src/shared/types";
+import { discogsMentionUrl } from "../../shared/discogsText";
+import { profileLinks, type ProfileLink } from "../../shared/siteLinks";
+import type { AboutMention, AboutRun, AliasRef, Credit, EntityDetail, EntityType, IssuedLabel, ReleaseEdition } from "../../shared/types";
 import { EntityPlayButton } from "./EntityPlay";
 import { ReleaseTracks } from "./ReleaseTracks";
 import { SiteIcon } from "./siteIcons";
@@ -177,6 +177,11 @@ function plural(word: string, count: number): string {
   return word.endsWith("s") ? `${word}es` : `${word}s`;
 }
 
+function editionLine(edition: ReleaseEdition): string {
+  const parts = [...edition.formatSummary, edition.country, edition.label].map((part) => part?.trim() ?? "").filter((part) => part.length > 0);
+  return parts.length > 0 ? parts.join(", ") : "pressing";
+}
+
 function mainArtists(record: EntityDetail): Credit[] {
   return record.credits.filter((credit) => credit.scope === "release" && credit.role === "Main" && (credit.anv || credit.name));
 }
@@ -279,20 +284,16 @@ function LoadedImage({ url, className }: { url: string; className: string }) {
   );
 }
 
+export type DetailAction = { label: string; onClick: () => void };
+
 export function Detail({
   record,
-  useLabel,
-  replaceLabel,
-  onUse,
-  onReplace,
+  actions,
   onOpen,
   onMention,
 }: {
   record: EntityDetail;
-  useLabel: string | null;
-  replaceLabel?: string | null;
-  onUse: () => void;
-  onReplace?: () => void;
+  actions?: DetailAction[];
   onOpen: (type: EntityType, id: number) => void;
   onMention: (mention: AboutMention) => void;
 }) {
@@ -301,6 +302,7 @@ export function Detail({
   const image = record.imageUrl || record.thumbUrl;
   const artists = record.type === "release" ? mainArtists(record) : [];
   const released = formatReleased(record.released, record.year);
+  const otherVersions = record.editions.filter((edition) => edition.id !== record.editionId);
   const facts: { key: string; value: ReactNode; wide?: boolean }[] = [];
   if (record.realname) facts.push({ key: "Real name", value: record.realname });
   if (record.aliases.length > 0) {
@@ -360,25 +362,28 @@ export function Detail({
         <div className="detail-copy">
           <p className="eyebrow">{record.type}</p>
           <h2>{record.name}</h2>
-          {(useLabel || (replaceLabel && onReplace)) && (
+          {actions && actions.length > 0 && (
             <p className="detail-actions">
-              {useLabel && (
-                <button type="button" className="text-button" onClick={onUse}>
-                  {useLabel}
-                </button>
-              )}
-              {useLabel && replaceLabel && onReplace ? " · " : null}
-              {replaceLabel && onReplace && (
-                <button type="button" className="text-button" onClick={onReplace}>
-                  {replaceLabel}
-                </button>
-              )}
+              {actions.map((action, index) => (
+                <Fragment key={action.label}>
+                  {index > 0 && " · "}
+                  <button type="button" className="text-button" onClick={action.onClick}>
+                    {action.label}
+                  </button>
+                </Fragment>
+              ))}
             </p>
           )}
         </div>
         <div className="detail-tools">
-          <DiscogsLink href={discogsHref(record.type, record.id)} />
-          <EntityPlayButton className="entity-play" type={record.type} id={record.id} name={record.name} record={record} />
+          <DiscogsLink href={discogsHref(record.type, record.editionId ?? record.id)} />
+          <EntityPlayButton
+            className="entity-play"
+            type={record.type}
+            id={record.editionId ?? record.id}
+            name={record.name}
+            record={record}
+          />
         </div>
       </div>
       {(facts.length > 0 || hasAbout || record.tracklist.length > 0) && (
@@ -401,8 +406,37 @@ export function Detail({
           {record.tracklist.length > 0 && <ReleaseTracks record={record} onOpen={onOpen} />}
         </div>
       )}
+      {otherVersions.length > 0 && (
+        <OtherVersions key={`versions:${record.editionId ?? record.id}`} editions={otherVersions} onOpen={onOpen} />
+      )}
       <SiteLinks key={`${record.type}:${record.id}`} urls={record.urls} />
     </article>
+  );
+}
+
+function OtherVersions({
+  editions,
+  onOpen,
+}: {
+  editions: ReleaseEdition[];
+  onOpen: (type: EntityType, id: number) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <footer className="other-versions">
+      <button type="button" className="text-button versions-toggle" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}>
+        <span>{`${editions.length} other ${plural("version", editions.length)}`}</span>
+        <svg className="versions-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+          <path d="M6 9l6 6 6-6" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      {expanded &&
+        editions.map((edition) => (
+          <button key={edition.id} type="button" className="text-button edition-line" onClick={() => onOpen("release", edition.id)}>
+            {editionLine(edition)}
+          </button>
+        ))}
+    </footer>
   );
 }
 
