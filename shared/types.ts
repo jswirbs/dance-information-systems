@@ -1,5 +1,8 @@
 export type EntityType = "artist" | "label" | "release";
 
+/** Connections is the one-hop catalog. Related is same-type peers, one neighborhood per seed. */
+export type ExploreMode = "connections" | "related";
+
 export type Seed = {
   type: EntityType;
   id: number;

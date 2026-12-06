@@ -1,10 +1,6 @@
 import type { EntityType, GraphLinkKind } from "../shared/types.js";
 
-/**
- * Join shortest-path segments into one walk.
- * An interior stop matches on its id or any alias in its closure, so two
- * segments that reach the same artist through different aliases still connect.
- */
+/** Join shortest-path segments that meet on the same node. */
 
 export type WalkNodeRef = { type: EntityType; id: number };
 
@@ -19,27 +15,6 @@ export type Walk<N extends WalkNodeRef = WalkNodeRef> = {
   nodes: N[];
   links: WalkLink<N>[];
 };
-
-export function alignInteriorStops<N extends WalkNodeRef>(
-  segments: Array<Walk<N>>,
-  stops: N[],
-  closures: number[][],
-): Array<Walk<N>> {
-  const next = segments.map((segment) => ({
-    nodes: segment.nodes.slice(),
-    links: segment.links.map((link) => ({ ...link })),
-  }));
-  for (let joint = 1; joint < stops.length - 1; joint += 1) {
-    const stop = stops[joint];
-    const closure = closures[joint] ?? [];
-    if (!stop) continue;
-    const left = next[joint - 1];
-    const right = next[joint];
-    if (left) next[joint - 1] = retarget(left, "end", stop, closure);
-    if (right) next[joint] = retarget(right, "start", stop, closure);
-  }
-  return next;
-}
 
 export function joinWalks<N extends WalkNodeRef>(segments: Array<Walk<N>>): Walk<N> | null {
   if (segments.length === 0) return null;
@@ -62,25 +37,6 @@ export function joinWalks<N extends WalkNodeRef>(segments: Array<Walk<N>>): Walk
     if (seen.has(key)) return null;
     seen.add(key);
   }
-  return { nodes, links };
-}
-
-function retarget<N extends WalkNodeRef>(
-  walk: Walk<N>,
-  which: "start" | "end",
-  stop: N,
-  closure: number[],
-): Walk<N> {
-  const index = which === "start" ? 0 : walk.nodes.length - 1;
-  const node = walk.nodes[index];
-  if (!node || node.type !== stop.type || node.id === stop.id || !closure.includes(node.id)) return walk;
-  const nodes = walk.nodes.slice();
-  nodes[index] = stop;
-  const links = walk.links.map((link) => ({
-    ...link,
-    source: link.source === node ? stop : link.source,
-    target: link.target === node ? stop : link.target,
-  }));
   return { nodes, links };
 }
 

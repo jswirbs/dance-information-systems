@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { DEFAULT_NODE_CAP } from "../../shared/constants";
-import type { AboutMention, EntityDetail, EntityType, GraphPayload, PathKind, PathPayload, RelatedRow, SearchHit, Seed } from "../../shared/types";
+import type { AboutMention, EntityDetail, EntityType, ExploreMode, GraphPayload, PathKind, PathPayload, RelatedRow, SearchHit, Seed } from "../../shared/types";
 import { ApiError, api } from "./api";
 import { ExplorePanel } from "./ExplorePanel";
 import { GraphView } from "./GraphView";
@@ -32,10 +32,11 @@ export function App() {
   const [detail, setDetail] = useState<EntityDetail | null>(null);
   const [missing, setMissing] = useState<AboutMention | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [listHoverId, setListHoverId] = useState<string | null>(null);
   const detailToken = useRef(0);
 
   const [seeds, setSeeds] = useState<SearchHit[]>([]);
-  const [exploreTarget, setExploreTarget] = useState<EntityType>("label");
+  const [exploreMode, setExploreMode] = useState<ExploreMode>("connections");
   const [rows, setRows] = useState<RelatedRow[]>([]);
   const [graph, setGraph] = useState<GraphPayload | null>(null);
   const [exploreError, setExploreError] = useState<string | null>(null);
@@ -97,12 +98,13 @@ export function App() {
       return;
     }
     const body: Seed[] = seeds.map(({ type, id }) => ({ type, id }));
+    const listLimit = exploreMode === "connections" ? graphCap : 25;
     let cancelled = false;
     setExploreError(null);
     setExploreLoading(true);
     setRows([]);
     setGraph(null);
-    Promise.all([api.related(body, exploreTarget), api.graph(body, exploreTarget, graphCap)])
+    Promise.all([api.related(body, exploreMode, listLimit), api.graph(body, exploreMode, graphCap)])
       .then(([nextRows, nextGraph]) => {
         if (cancelled) return;
         setRows(nextRows);
@@ -119,7 +121,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [seeds, exploreTarget, graphCap]);
+  }, [seeds, exploreMode, graphCap]);
 
   useEffect(() => {
     pathAvoid.current = null;
@@ -199,36 +201,17 @@ export function App() {
   async function addSeed(hit: SearchHit) {
     setQuery("");
     setHits([]);
-    if (hit.type === "artist") {
-      const record = await api.entity("artist", hit.id);
-      const clique = new Set([hit.id, ...record.aliases.map((alias) => alias.id)]);
-      setSeeds((current) => {
-        if (current.some((seed) => seed.type === "artist" && clique.has(seed.id))) return current;
-        return [...current, hit];
-      });
-    } else {
-      setSeeds((current) => (current.some((seed) => seed.type === hit.type && seed.id === hit.id) ? current : [...current, hit]));
-    }
+    setSeeds((current) => (current.some((seed) => seed.type === hit.type && seed.id === hit.id) ? current : [...current, hit]));
     await openDetail(hit.type, hit.id);
   }
 
   async function fillStop(hit: SearchHit, index = focused) {
     setQuery("");
     setHits([]);
-    if (hit.type === "artist") {
-      const record = await api.entity("artist", hit.id);
-      const clique = new Set([hit.id, ...record.aliases.map((alias) => alias.id)]);
-      const other = stops.find((stop, slot) => slot !== index && stop?.type === "artist" && clique.has(stop.id));
-      if (other) {
-        setPathError("same_clique");
-        return;
-      }
-    } else {
-      const other = stops.find((stop, slot) => slot !== index && stop?.type === hit.type && stop.id === hit.id);
-      if (other) {
-        setPathError(hit.type === "label" ? "same_label" : "same_release");
-        return;
-      }
+    const other = stops.find((stop, slot) => slot !== index && stop?.type === hit.type && stop.id === hit.id);
+    if (other) {
+      setPathError(hit.type === "artist" ? "same_artist" : hit.type === "label" ? "same_label" : "same_release");
+      return;
     }
     setPathError(null);
     setStops((current) => current.map((stop, slot) => (slot === index ? hit : stop)));
@@ -396,13 +379,14 @@ export function App() {
           {mode === "explore" ? (
             <ExplorePanel
               seeds={seeds}
-              target={exploreTarget}
+              mode={exploreMode}
               rows={rows}
               error={exploreError}
               loading={exploreLoading}
               onRemoveSeed={(seed) => setSeeds((current) => current.filter((item) => item !== seed))}
-              onTarget={setExploreTarget}
+              onMode={setExploreMode}
               onOpen={(type, id) => void openDetail(type, id)}
+              onHighlight={setListHoverId}
             />
           ) : (
             <PathPanel
@@ -442,6 +426,7 @@ export function App() {
             <GraphView
               payload={graph}
               selectedId={selectedId}
+              highlightId={listHoverId}
               nodeCap={nodeCap}
               onNodeCapChange={setNodeCap}
               onSelect={(type, id) => void openDetail(type, id)}
@@ -468,7 +453,8 @@ export function App() {
                   disambiguator: null,
                 })
               }
-              relatedType={exploreTarget}
+              relatedType={seeds.every((seed) => seed.type === seeds[0]?.type) ? seeds[0]?.type : undefined}
+              exploreMode={exploreMode}
               loading={exploreLoading}
               emptyMessage="Add a seed to draw the neighborhood."
               onStartPath={startPath}

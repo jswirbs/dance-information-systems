@@ -692,9 +692,9 @@ main {
 }
 .urls a { cursor: pointer; }
 .urls a:has(.site-icon-wide),
-.urls-measure [data-site]:has(.site-icon-wide) > span { width: 30px; }
+.urls-measure [data-site]:has(.site-icon-wide) > span { width: 21px; }
 .urls svg { width: 16px; height: 16px; display: block; }
-.urls .site-icon-wide { width: 30px; height: 16px; }
+.urls .site-icon-wide { width: 21px; height: 10.9px; }
 .urls .site-icon { fill: currentColor; }
 .urls .site-web {
   fill: none;

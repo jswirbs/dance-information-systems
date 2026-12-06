@@ -1,6 +1,7 @@
 import type {
   EntityDetail,
   EntityType,
+  ExploreMode,
   GraphPayload,
   ImageResult,
   PathKind,
@@ -44,9 +45,10 @@ async function apiError(response: Response): Promise<ApiError> {
 
 export const api = {
   search: (q: string) => getJson<SearchHit[]>(`/api/search?q=${encodeURIComponent(q)}`),
-  related: (seeds: Seed[], target: EntityType) => postJson<RelatedRow[]>("/api/related", { seeds, target, limit: 25 }),
-  graph: (seeds: Seed[], target: EntityType, nodeCap: number) =>
-    postJson<GraphPayload>("/api/graph", { seeds, target, nodeCap }),
+  related: (seeds: Seed[], mode: ExploreMode, limit = 25) =>
+    postJson<RelatedRow[]>("/api/related", { seeds, mode, limit }),
+  graph: (seeds: Seed[], mode: ExploreMode, nodeCap: number) =>
+    postJson<GraphPayload>("/api/graph", { seeds, mode, nodeCap }),
   path: (stops: Seed[], kind: PathKind, seed: number, avoid?: string) =>
     postJson<PathPayload>("/api/path", { stops, kind, seed, ...(avoid ? { avoid } : {}) }),
   youtubeSearch: (q: string) => getJson<{ videoId: string | null; searchUrl: string }>(`/api/youtube-search?q=${encodeURIComponent(q)}`),

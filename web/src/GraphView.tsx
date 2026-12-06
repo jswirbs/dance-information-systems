@@ -3,8 +3,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import ForceGraph2D, { type ForceGraphMethods } from "react-force-graph-2d";
 import { ThinkingOrb } from "thinking-orbs";
 import { orbGravity } from "./cursor";
+import { keepSeedComponent } from "../../shared/connected";
 import { MAX_NODE_CAP, MIN_NODE_CAP } from "../../shared/constants";
-import type { EntityType, GraphLink, GraphNode, GraphPayload } from "../../shared/types";
+import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload } from "../../shared/types";
 import { EntityPlayButton } from "./EntityPlay";
 import { PATH_SOURCE, usePlayer } from "./player";
 import { Popover } from "./Popover";
@@ -40,6 +41,12 @@ const TYPES: EntityType[] = ["artist", "label", "release"];
 const EXPLORE_LAYOUTS: ExploreLayout[] = ["proximity", "rings"];
 const LAYOUT_LABEL: Record<ExploreLayout, string> = { proximity: "Proximity", rings: "Rings" };
 const FOCUS_ZOOM = 2.4;
+// Screen pixels kept clear around a fitted neighborhood.
+const FIT_PAD = 72;
+// The layout spreads a little after the first frame. Fit once with this slack so the camera never has to chase it.
+const FIT_ROOM = 0.8;
+// A one-node graph would otherwise scale until the dot fills the canvas.
+const MAX_FIT_ZOOM = 4;
 const PATH_STEP = 150;
 const PATH_STAGGER = 36;
 const PATH_JITTER_X = 20;
@@ -49,6 +56,12 @@ const RING_ORDER: EntityType[] = ["artist", "label", "release"];
 const RING_GAP = 175;
 // Sibling spacing along a ring. Just past the collide diameter, so a fan stays put.
 const RING_NODE_GAP = 32;
+// Neighboring proximity seeds sit this far apart on a circle.
+const SEED_GAP = 200;
+// Arc spacing for a seed's own nodes. Just past the collide diameter.
+const FAN_GAP = 34;
+// Related peers sit a little farther out than the raw similarity curve.
+const RELATED_DISTANCE_SCALE = 1.25;
 const DIM_ALPHA = 0.14;
 const SELECTED_DIM_ALPHA = 0.32;
 const LABEL_FONT = 11;
@@ -70,6 +83,7 @@ const AURA_SETTLE_TAU = 300;
 export function GraphView({
   payload,
   selectedId,
+  highlightId = null,
   nodeCap,
   onNodeCapChange,
   onSelect,
@@ -82,11 +96,13 @@ export function GraphView({
   showNodeCap = true,
   layout = "force",
   relatedType,
+  exploreMode,
   loading = false,
   emptyItalic = false,
 }: {
   payload: GraphPayload | null;
   selectedId: string | null;
+  highlightId?: string | null;
   nodeCap: number;
   onNodeCapChange: (value: number) => void;
   onSelect: (type: DrawNode["entityType"], id: number) => void;
@@ -99,6 +115,7 @@ export function GraphView({
   showNodeCap?: boolean;
   layout?: "force" | "path";
   relatedType?: EntityType;
+  exploreMode?: ExploreMode;
   loading?: boolean;
   emptyItalic?: boolean;
 }) {
@@ -154,8 +171,12 @@ export function GraphView({
     cache: new Map(),
   });
   const focusedId = useRef<string | null>(null);
+  // The neighborhood last framed. A selection that arrives with that graph is not a zoom target.
+  const drawnGraph = useRef<SimGraph | null>(null);
   const labelIds = useRef<Set<string> | null>(null);
   const hoverRef = useRef<string | null>(null);
+  // List hover, when that entity is actually drawn. Graph pointer hover still wins.
+  const listedHover = useRef<string | null>(null);
   const hoverLock = useRef(false);
   // Force-graph keeps the last pointer position, so a pointer that has left the frame
   // would otherwise keep the node under that stale point hovered.
@@ -200,7 +221,12 @@ export function GraphView({
     nowPlaying.current.link = null;
   }
 
-  const projected = useMemo(() => projectGraph(payload, visible), [payload, visible]);
+  const projected = useMemo(() => {
+    const graph = projectGraph(payload, visible);
+    // Hiding releases drops the only edge between an artist and a label. Keep the component that still touches a seed.
+    if (layout === "path") return graph;
+    return keepSeedComponent(graph.nodes, graph.links);
+  }, [payload, visible, layout]);
   const data = useMemo(() => {
     const signature = activeLayout === "path" ? orderedSignature(projected) : graphSignature(projected);
     const store = graphStore.current;
@@ -216,9 +242,17 @@ export function GraphView({
     // force layout treat every node as new and fly in from the origin.
     store.signature = signature;
     store.layout = activeLayout;
-    store.data = adoptGraph(projected, store.cache, activeLayout, layoutChanged, relatedType);
+    store.data = adoptGraph(
+      projected,
+      store.cache,
+      activeLayout,
+      layoutChanged,
+      relatedType,
+      exploreMode === "related",
+    );
     return store.data;
-  }, [projected, activeLayout, relatedType]);
+  }, [projected, activeLayout, relatedType, exploreMode]);
+  listedHover.current = highlightId != null && data.nodes.some((node) => node.id === highlightId) ? highlightId : null;
   if (nodeActive && session) nowPlaying.current.nodes = playingNodeIds(session, data.links);
   else if (activeLayout === "path" || aura.current.presence < 0.015) nowPlaying.current.nodes = EMPTY_IDS;
 
@@ -249,54 +283,66 @@ export function GraphView({
     // Rings hold their shape with a positioning force, so link strength stays low.
     const linkForce = asForce(graph.d3Force("link"));
     const chargeForce = asForce(graph.d3Force("charge"));
-    linkForce?.distance?.((link) => linkDistance(link, activeLayout));
+    const related = exploreMode === "related";
+    linkForce?.distance?.((link) => linkDistance(link, activeLayout, related));
+    const centerForce = asForce(graph.d3Force("center"));
     if (activeLayout === "rings") {
       const radii = ringRadii(data.nodes, relatedType);
       writeStrength(linkForce, 0.012);
       writeStrength(chargeForce, -4);
+      writeStrength(centerForce, 1);
       putForce(graph, "radial", forceRadial<DrawNode>((node) => ringRadius(node, radii), 0, 0).strength(0.95));
       putForce(graph, "collide", forceCollide<DrawNode>(14));
     } else {
       // Similarity holds its rest length. Issued records and sublabels sit on their label; a credit only draws that clump toward the artist.
       // Rest lengths are longer than the collide diameter, so this only breaks up a pile, such as many artists on one seed.
+      // Center only slides the cloud's midpoint to the origin. A lighter charge keeps an outer fan from inflating into one big ring.
       writeStrength(linkForce, ((link: SimLink) => proximityStrength(link)) as Strength);
-      writeStrength(chargeForce, -22);
+      writeStrength(chargeForce, -12);
+      writeStrength(centerForce, 1);
       putForce(graph, "radial", null);
       putForce(graph, "collide", forceCollide<DrawNode>(14));
     }
     graph.d3ReheatSimulation();
-  }, [data, ready, activeLayout, relatedType]);
+  }, [data, ready, activeLayout, relatedType, exploreMode]);
 
   useEffect(() => {
     if (activeLayout !== "proximity") return;
     if (!selectedId) {
       focusedId.current = null;
+      drawnGraph.current = data;
       return;
     }
-    if (!ready || focusedId.current === selectedId) return;
+    if (!ready) return;
+    // Drawing a neighborhood fits every node. The seed is selected as part of
+    // that draw, and zooming to it would crop the graph that just arrived.
+    if (drawnGraph.current !== data) {
+      drawnGraph.current = data;
+      focusedId.current = selectedId;
+      return;
+    }
+    if (focusedId.current === selectedId) return;
     const node = data.nodes.find((item) => item.id === selectedId);
     const graph = ref.current;
-    if (!graph || !node || node.x == null || node.y == null) return;
+    if (!graph || !node || node.x == null || node.y == null || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return;
     focusedId.current = selectedId;
     // Zoom first so the center tween runs last and lands on the node.
     graph.zoom(FOCUS_ZOOM, 500);
     graph.centerAt(node.x, node.y, 500);
-  }, [selectedId, data.nodes, ready, activeLayout]);
+  }, [selectedId, data, ready, activeLayout]);
 
-  useEffect(() => {
-    if (activeLayout !== "rings") return;
-    if (!ready || data.nodes.length === 0) return;
-    let cancelled = false;
-    const fit = () => {
-      if (!cancelled) ref.current?.zoomToFit(0, 72);
-    };
-    const soon = window.setTimeout(fit, 50);
-    const later = window.setTimeout(fit, 1100);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(soon);
-      window.clearTimeout(later);
-    };
+  useLayoutEffect(() => {
+    if (activeLayout === "path" || !ready || data.nodes.length === 0) return;
+    const framed = fitNeighborhood(ref.current, size.width, size.height);
+    // The graph library applies its own zoom just after mount. Put the same frame back; don't follow the simulation.
+    const soon = window.setTimeout(() => {
+      const graph = ref.current;
+      if (!graph || !framed) return;
+      if (Math.abs(graph.zoom() - framed.scale) <= 0.015) return;
+      graph.zoom(framed.scale, 0);
+      graph.centerAt(framed.x, framed.y, 0);
+    }, 50);
+    return () => window.clearTimeout(soon);
   }, [activeLayout, ready, data, size.width, size.height]);
 
   useEffect(() => {
@@ -398,12 +444,12 @@ export function GraphView({
           return;
         }
       }
-      hoverRef.current = null;
-      setHoverNode(null);
-      if (layoutRef.current !== "path") {
-        fadeClock.current = 0;
-        setFading(true);
+      // The pointer left the canvas. A list row can keep the same highlight going.
+      if (!pointerInside.current && listedHover.current) {
+        pinHighlight(listedHover.current);
+        return;
       }
+      clearHighlight();
     }, HOVER_CLEAR_MS);
   }
 
@@ -449,14 +495,62 @@ export function GraphView({
 
   function holdHover(node: DrawNode) {
     cancelHoverClear();
-    if (hoverRef.current === node.id) return;
+    const same = hoverRef.current === node.id;
     hoverRef.current = node.id;
     setHoverNode((current) => (current?.id === node.id ? current : node));
+    if (same) return;
     if (layoutRef.current !== "path") {
       fadeClock.current = 0;
       setFading(true);
     }
   }
+
+  // Same neighbor fade as a hovered node, without the play button that follows the pointer.
+  function pinHighlight(id: string) {
+    cancelHoverClear();
+    const same = hoverRef.current === id;
+    hoverRef.current = id;
+    setHoverNode(null);
+    if (same) return;
+    if (layoutRef.current !== "path") {
+      fadeClock.current = 0;
+      setFading(true);
+    }
+  }
+
+  function clearHighlight() {
+    cancelHoverClear();
+    if (hoverRef.current == null) {
+      setHoverNode(null);
+      return;
+    }
+    hoverRef.current = null;
+    setHoverNode(null);
+    if (layoutRef.current !== "path") {
+      fadeClock.current = 0;
+      setFading(true);
+    }
+  }
+
+  useEffect(() => {
+    if (layoutRef.current === "path") return;
+    const listed = listedHover.current;
+    if (pointerInside.current) {
+      if (listed) return;
+      const landed = nodeUnderPointer(pointer.current.x, pointer.current.y);
+      if (landed) holdHover(landed);
+      else clearHighlight();
+      return;
+    }
+    if (listed) pinHighlight(listed);
+    else clearHighlight();
+  }, [highlightId]);
+
+  useEffect(() => {
+    if (layoutRef.current === "path" || pointerInside.current) return;
+    const listed = listedHover.current;
+    if (listed) pinHighlight(listed);
+  }, [data]);
 
   useEffect(() => {
     const frame = frameRef.current;
@@ -579,7 +673,8 @@ export function GraphView({
             graphData={data}
             backgroundColor="var(--bg)"
             nodeId="id"
-            cooldownTicks={activeLayout === "rings" ? 160 : 90}
+            cooldownTicks={activeLayout === "rings" ? 130 : 68}
+            d3AlphaDecay={0.032}
             autoPauseRedraw={!fading && !auraLive && !auraMoving && !blending}
             nodeLabel={activeLayout === "path" ? () => "" : (node) => nodePhrase(node as DrawNode)}
             linkLabel={(link) => linkPhrase(link as SimLink)}
@@ -801,6 +896,7 @@ function adoptGraph(
   layout: GraphLayout,
   layoutChanged: boolean,
   focus?: EntityType,
+  related = false,
 ): SimGraph {
   const live = new Set(graph.nodes.map((node) => node.id));
   for (const id of cache.keys()) {
@@ -813,13 +909,20 @@ function adoptGraph(
     return taken.node;
   });
   if (layout === "path") pinPath(nodes);
-  else if (layoutChanged) arrange(nodes, graph.links, layout, focus);
-  else {
+  else if (layout === "rings") {
+    if (layoutChanged) arrange(nodes, graph.links, layout, focus, related);
+    else {
+      unpinRetiredSeeds(nodes, previousSeeds);
+      pinNewSeeds(nodes, previousSeeds, "center");
+      placeNewcomers(nodes, graph.links, layout, focus, related);
+      dropUnplaced(nodes, graph.links, layout, focus);
+    }
+  } else if (layoutChanged || !seedsOnCircle(nodes)) {
+    // Adding a seed used to leave the older ones pinned, so the circle never evened out.
+    arrange(nodes, graph.links, "proximity", focus, related);
+  } else {
     unpinRetiredSeeds(nodes, previousSeeds);
-    if (layout === "proximity") pinNewSeeds(nodes, previousSeeds, "row");
-    if (layout === "rings") pinNewSeeds(nodes, previousSeeds, "center");
-    placeNewcomers(nodes, graph.links, layout, focus);
-    dropUnplaced(nodes, graph.links, layout, focus);
+    placeProximity(nodes, graph.links, related);
   }
   return { nodes, links: graph.links.map((link) => ({ ...link })) };
 }
@@ -842,7 +945,7 @@ function takeNode(node: GraphNode, cache: Map<string, DrawNode>): { node: DrawNo
   return { node: existing, wasSeed };
 }
 
-function arrange(nodes: DrawNode[], links: GraphLink[], layout: ExploreLayout, focus?: EntityType) {
+function arrange(nodes: DrawNode[], links: GraphLink[], layout: ExploreLayout, focus?: EntityType, related = false) {
   for (const node of nodes) {
     delete node.fx;
     delete node.fy;
@@ -850,20 +953,46 @@ function arrange(nodes: DrawNode[], links: GraphLink[], layout: ExploreLayout, f
     node.vy = 0;
   }
   if (layout === "proximity") {
-    pinNewSeeds(nodes, new Set(), "row");
+    for (const node of nodes) {
+      if (node.seed) continue;
+      delete node.x;
+      delete node.y;
+    }
+    pinNewSeeds(nodes, new Set(), "circle");
+    placeProximity(nodes, links, related);
     return;
   }
   pinNewSeeds(nodes, new Set(), "center");
   scatterRings(nodes, links, focus);
 }
 
-function pinNewSeeds(nodes: DrawNode[], previousSeeds: Set<string>, mode: "row" | "center") {
+function seedPoint(index: number, count: number): { x: number; y: number } {
+  if (count <= 1) return { x: 0, y: 0 };
+  const radius = SEED_GAP / (2 * Math.sin(Math.PI / count));
+  const angle = (index / count) * Math.PI * 2 - Math.PI;
+  return { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius };
+}
+
+function seedsOnCircle(nodes: DrawNode[]): boolean {
+  const seeds = nodes.filter((node) => node.seed);
+  return seeds.every((node, index) => {
+    const at = seedPoint(index, seeds.length);
+    return node.fx != null && node.fy != null && Math.hypot(node.fx - at.x, node.fy - at.y) < 1;
+  });
+}
+
+function pinNewSeeds(nodes: DrawNode[], previousSeeds: Set<string>, mode: "circle" | "center") {
   const seeds = nodes.filter((node) => node.seed);
   seeds.forEach((node, index) => {
     if (previousSeeds.has(node.id) && node.fx != null) return;
-    if (mode === "row") {
-      node.fx = (index - (seeds.length - 1) / 2) * 80;
-      node.fy = 0;
+    if (mode === "circle") {
+      const at = seedPoint(index, seeds.length);
+      node.fx = at.x;
+      node.fy = at.y;
+      node.x = at.x;
+      node.y = at.y;
+      node.vx = 0;
+      node.vy = 0;
       return;
     }
     const spread = seeds.length === 1 ? 0 : 22;
@@ -980,8 +1109,9 @@ function placeAroundParents(
 
 function ringOrder(focus?: EntityType): EntityType[] {
   // Releases sit between artists and labels, since that is the link between them.
-  if (focus === "artist") return ["artist", "release", "label"];
-  const start = focus ? RING_ORDER.indexOf(focus) : 0;
+  // Mixed seeds have no single focus and use that same order.
+  if (focus == null || focus === "artist") return ["artist", "release", "label"];
+  const start = RING_ORDER.indexOf(focus);
   if (start <= 0) return RING_ORDER;
   return [...RING_ORDER.slice(start), ...RING_ORDER.slice(0, start)];
 }
@@ -1106,6 +1236,35 @@ function angleDistance(a: number, b: number): number {
   return Math.min(gap, Math.PI * 2 - gap);
 }
 
+function placedBBox(graph: ForceGraphMethods): { x: [number, number]; y: [number, number] } | null {
+  const bbox = graph.getGraphBbox((node) => {
+    const placed = node as DrawNode;
+    return Number.isFinite(placed.x) && Number.isFinite(placed.y);
+  });
+  if (!bbox || !Number.isFinite(bbox.x[0]) || !Number.isFinite(bbox.x[1]) || !Number.isFinite(bbox.y[0]) || !Number.isFinite(bbox.y[1])) {
+    return null;
+  }
+  return bbox;
+}
+
+function fitNeighborhood(
+  graph: ForceGraphMethods | undefined,
+  width: number,
+  height: number,
+): { scale: number; x: number; y: number } | null {
+  if (!graph || width <= 0 || height <= 0) return null;
+  const bbox = placedBBox(graph);
+  if (!bbox) return null;
+  const spanX = Math.max(bbox.x[1] - bbox.x[0], 1);
+  const spanY = Math.max(bbox.y[1] - bbox.y[0], 1);
+  const scale = Math.min(MAX_FIT_ZOOM, Math.max(width - FIT_PAD * 2, 1) / spanX, Math.max(height - FIT_PAD * 2, 1) / spanY) * FIT_ROOM;
+  const framed = { scale: Math.max(scale, 0.05), x: (bbox.x[0] + bbox.x[1]) / 2, y: (bbox.y[0] + bbox.y[1]) / 2 };
+  // Zoom first so the center lands at the final scale.
+  graph.zoom(framed.scale, 0);
+  graph.centerAt(framed.x, framed.y, 0);
+  return framed;
+}
+
 function fitPath(graph: ForceGraphMethods, nodes: DrawNode[], width: number, height: number) {
   let minX = Infinity;
   let maxX = -Infinity;
@@ -1128,7 +1287,176 @@ function fitPath(graph: ForceGraphMethods, nodes: DrawNode[], width: number, hei
   graph.centerAt((minX + maxX) / 2, (minY + maxY) / 2, 400);
 }
 
-function placeNewcomers(nodes: DrawNode[], links: GraphLink[], layout: ExploreLayout, focus?: EntityType) {
+type ProximitySeat = { node: DrawNode; link: GraphLink };
+
+function placeProximity(nodes: DrawNode[], links: GraphLink[], related: boolean) {
+  const hasPoint = (node: DrawNode) => Number.isFinite(node.x) && Number.isFinite(node.y);
+  const seeds = nodes.filter((node) => node.seed && hasPoint(node));
+  const seedById = new Map(seeds.map((node) => [node.id, node]));
+  const groups = new Map<string, { seeds: DrawNode[]; seats: ProximitySeat[] }>();
+  const later: DrawNode[] = [];
+  for (const node of nodes) {
+    if (node.seed || hasPoint(node)) continue;
+    const ties = seedTies(node.id, links, seedById);
+    if (ties.length === 0) {
+      later.push(node);
+      continue;
+    }
+    const key = ties.map((tie) => tie.seed.id).sort().join("|");
+    const group = groups.get(key) ?? { seeds: ties.map((tie) => tie.seed), seats: [] };
+    group.seats.push({ node, link: preferSimilar(ties).link });
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    group.seats.sort((a, b) => a.node.name.localeCompare(b.node.name) || a.node.id.localeCompare(b.node.id));
+    if (group.seeds.length === 1) placeFan(group.seats, group.seeds[0], seeds.length === 1, related);
+    else placeBetween(group.seats, group.seeds);
+  }
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  let rest = later;
+  for (let pass = 0; pass < nodes.length && rest.length > 0; pass++) {
+    const next: DrawNode[] = [];
+    const ready: { node: DrawNode; anchor: DrawNode; link: GraphLink }[] = [];
+    for (const node of rest) {
+      const anchor = anchoredNeighbor(node.id, links, byId);
+      if (!anchor) next.push(node);
+      else ready.push({ node, anchor: anchor.node, link: anchor.link });
+    }
+    const byAnchor = new Map<string, typeof ready>();
+    for (const item of ready) {
+      const list = byAnchor.get(item.anchor.id) ?? [];
+      list.push(item);
+      byAnchor.set(item.anchor.id, list);
+    }
+    for (const group of byAnchor.values()) {
+      const anchor = group[0].anchor;
+      const outward = Math.atan2(anchor.y ?? 0, anchor.x ?? 0);
+      group.sort((a, b) => a.node.name.localeCompare(b.node.name) || a.node.id.localeCompare(b.node.id));
+      group.forEach((item, index) => {
+        const arc = Math.PI * 0.7;
+        const angle = group.length === 1 ? outward : outward + (index / (group.length - 1) - 0.5) * arc;
+        const distance = Math.min(proximityDistance(item.link, related), 84);
+        setStill(item.node, (anchor.x ?? 0) + Math.cos(angle) * distance, (anchor.y ?? 0) + Math.sin(angle) * distance);
+      });
+    }
+    if (next.length === rest.length) break;
+    rest = next;
+  }
+}
+
+function seedTies(
+  id: string,
+  links: GraphLink[],
+  seedById: Map<string, DrawNode>,
+): { seed: DrawNode; link: GraphLink }[] {
+  const ties = new Map<string, { seed: DrawNode; link: GraphLink }>();
+  for (const link of links) {
+    const otherId = link.source === id ? link.target : link.target === id ? link.source : "";
+    const seed = otherId ? seedById.get(otherId) : undefined;
+    if (!seed) continue;
+    const current = ties.get(seed.id);
+    if (!current || (link.kind === "SIMILAR" && current.link.kind !== "SIMILAR")) ties.set(seed.id, { seed, link });
+  }
+  return [...ties.values()];
+}
+
+function preferSimilar(ties: { seed: DrawNode; link: GraphLink }[]): { seed: DrawNode; link: GraphLink } {
+  return ties.find((tie) => tie.link.kind === "SIMILAR") ?? ties[0];
+}
+
+function placeFan(seats: ProximitySeat[], seed: DrawNode, sole: boolean, related: boolean) {
+  const arc = sole ? Math.PI * 2 : Math.PI * 1.2;
+  const outward = sole ? -Math.PI / 2 : Math.atan2(seed.y ?? 0, seed.x ?? 0);
+  const spots = related ? similarSpots(seats, arc, outward) : packedSpots(seats.length, arc, outward);
+  seats.forEach((seat, index) => {
+    const spot = spots[index];
+    setStill(seat.node, (seed.x ?? 0) + Math.cos(spot.angle) * spot.radius, (seed.y ?? 0) + Math.sin(spot.angle) * spot.radius);
+  });
+}
+
+function similarSpots(seats: ProximitySeat[], arc: number, outward: number): { radius: number; angle: number }[] {
+  const full = arc > Math.PI * 1.9;
+  return seats.map((seat, index) => ({
+    radius: proximityDistance(seat.link, true),
+    angle: full ? outward + (index / Math.max(seats.length, 1)) * arc : fanAngle(index, seats.length, arc, outward),
+  }));
+}
+
+function packedSpots(count: number, arc: number, outward: number): { radius: number; angle: number }[] {
+  const spots: { radius: number; angle: number }[] = [];
+  let radius = 80;
+  let left = count;
+  const full = arc > Math.PI * 1.9;
+  while (left > 0) {
+    const slots = Math.max(1, Math.floor((radius * arc) / FAN_GAP));
+    const take = Math.min(left, slots);
+    for (let index = 0; index < take; index++) {
+      const angle = full ? outward + (index / take) * arc : fanAngle(index, take, arc, outward);
+      spots.push({ radius, angle });
+    }
+    left -= take;
+    radius += FAN_GAP;
+  }
+  return spots;
+}
+
+function fanAngle(index: number, count: number, arc: number, outward: number): number {
+  if (count <= 1) return outward;
+  return outward + (index / (count - 1) - 0.5) * arc;
+}
+
+function placeBetween(seats: ProximitySeat[], seeds: DrawNode[]) {
+  let cx = 0;
+  let cy = 0;
+  for (const seed of seeds) {
+    cx += seed.x ?? 0;
+    cy += seed.y ?? 0;
+  }
+  cx /= seeds.length;
+  cy /= seeds.length;
+  let ax = seeds[0];
+  let bx = seeds[1] ?? seeds[0];
+  let best = -1;
+  for (let i = 0; i < seeds.length; i++) {
+    for (let j = i + 1; j < seeds.length; j++) {
+      const gap = Math.hypot((seeds[i].x ?? 0) - (seeds[j].x ?? 0), (seeds[i].y ?? 0) - (seeds[j].y ?? 0));
+      if (gap > best) {
+        best = gap;
+        ax = seeds[i];
+        bx = seeds[j];
+      }
+    }
+  }
+  let tx = (bx.x ?? 0) - (ax.x ?? 0);
+  let ty = (bx.y ?? 0) - (ax.y ?? 0);
+  const span = Math.hypot(tx, ty) || 1;
+  tx /= span;
+  ty /= span;
+  const cols = Math.ceil(Math.sqrt(seats.length));
+  const rows = Math.ceil(seats.length / cols);
+  seats.forEach((seat, index) => {
+    const col = index % cols;
+    const row = Math.floor(index / cols);
+    const along = (col - (cols - 1) / 2) * FAN_GAP;
+    const across = (row - (rows - 1) / 2) * FAN_GAP;
+    setStill(seat.node, cx + tx * along - ty * across, cy + ty * along + tx * across);
+  });
+}
+
+function setStill(node: DrawNode, x: number, y: number) {
+  node.x = x;
+  node.y = y;
+  node.vx = 0;
+  node.vy = 0;
+}
+
+function placeNewcomers(
+  nodes: DrawNode[],
+  links: GraphLink[],
+  layout: ExploreLayout,
+  focus?: EntityType,
+  related = false,
+) {
   const placed = (node: DrawNode) => Number.isFinite(node.x) && Number.isFinite(node.y);
   if (!nodes.some(placed)) return;
   const radii = layout === "rings" ? ringRadii(nodes, focus) : null;
@@ -1147,8 +1475,9 @@ function placeNewcomers(nodes: DrawNode[], links: GraphLink[], layout: ExploreLa
         continue;
       }
       const angle = (byId.size - pending.length + next.length) * 2.4;
-      node.x = anchor.x! + Math.cos(angle) * 36;
-      node.y = anchor.y! + Math.sin(angle) * 36;
+      const distance = proximityDistance(anchor.link, related);
+      node.x = anchor.node.x! + Math.cos(angle) * distance;
+      node.y = anchor.node.y! + Math.sin(angle) * distance;
     }
     if (next.length === pending.length) break;
     pending = next;
@@ -1175,11 +1504,15 @@ function dropUnplaced(nodes: DrawNode[], links: GraphLink[], layout: ExploreLayo
   });
 }
 
-function anchoredNeighbor(id: string, links: GraphLink[], byId: Map<string, DrawNode>): DrawNode | undefined {
+function anchoredNeighbor(
+  id: string,
+  links: GraphLink[],
+  byId: Map<string, DrawNode>,
+): { node: DrawNode; link: GraphLink } | undefined {
   for (const link of links) {
     const otherId = link.source === id ? link.target : link.target === id ? link.source : "";
     const other = otherId ? byId.get(otherId) : undefined;
-    if (other && Number.isFinite(other.x) && Number.isFinite(other.y)) return other;
+    if (other && Number.isFinite(other.x) && Number.isFinite(other.y)) return { node: other, link };
   }
   return undefined;
 }
@@ -1308,14 +1641,17 @@ function putForce(graph: ForceGraphMethods, name: string, force: object | null) 
   graph.d3Force(name, force as never);
 }
 
-function linkDistance(link: SimLink, layout: GraphLayout): number {
-  if (layout === "proximity") return proximityDistance(link);
+function linkDistance(link: SimLink, layout: GraphLayout, related = false): number {
+  if (layout === "proximity") return proximityDistance(link, related);
   if (link.kind === "SIMILAR" && link.score) return Math.max(40, 150 / link.score);
   return 46;
 }
 
-function proximityDistance(link: SimLink): number {
-  if (link.kind === "SIMILAR" && link.score) return 36 + 200 * Math.exp(-link.score / 5);
+function proximityDistance(link: { kind: GraphLink["kind"]; score?: number }, related = false): number {
+  if (link.kind === "SIMILAR" && link.score) {
+    const distance = 36 + 200 * Math.exp(-link.score / 5);
+    return related ? distance * RELATED_DISTANCE_SCALE : distance;
+  }
   if (link.kind === "ISSUED" || link.kind === "SUBLABEL_OF") return 42;
   if (link.kind === "ALIAS_OF" || link.kind === "MEMBER_OF") return 36;
   return 120;

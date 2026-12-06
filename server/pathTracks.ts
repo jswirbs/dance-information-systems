@@ -2,7 +2,6 @@ import { asNumber, asString, withSession } from "../shared/db.js";
 import { parseJson } from "./cypher.js";
 import type { Credit, EntityType, GraphLinkKind, PathTrack, Track, VideoLink } from "../shared/types.js";
 import { parseYouTubeId, titlesMatch } from "../shared/youtube.js";
-import { closureIds } from "./queries.js";
 
 const CREDIT_KINDS = new Set<GraphLinkKind>(["PRIMARY_ON", "APPEARS_ON", "REMIXED"]);
 
@@ -23,17 +22,15 @@ export async function tracksForWalk(nodes: WalkNode[], links: WalkLink[]): Promi
   const releaseIds = [...new Set(nodes.filter((node) => node.type === "release").map((node) => node.id))];
   if (releaseIds.length === 0) return [];
   const releases = await loadEditions(releaseIds);
-  const cliques = new Map<number, Set<number>>();
   const tracks: PathTrack[] = [];
   for (let index = 0; index < links.length; index += 1) {
     const link = links[index]!;
     if (!CREDIT_KINDS.has(link.kind)) continue;
     const ends = creditEnds(link);
     if (!ends) continue;
-    const clique = await cliqueFor(ends.artist.id, cliques);
-    const release = pickEdition(releases.get(ends.release.id) ?? [], clique, link.kind);
+    const release = pickEdition(releases.get(ends.release.id) ?? [], ends.artist.id, link.kind);
     if (!release) continue;
-    const picked = pickTrack(release, clique, link.kind);
+    const picked = pickTrack(release, ends.artist.id, link.kind);
     if (!picked) continue;
     tracks.push({
       releaseId: release.id,
@@ -90,56 +87,46 @@ async function loadEditions(ids: number[]): Promise<Map<number, ReleaseAudio[]>>
   return map;
 }
 
-async function cliqueFor(artistId: number, cliques: Map<number, Set<number>>): Promise<Set<number>> {
-  const existing = cliques.get(artistId);
-  if (existing) return existing;
-  const clique = new Set(await closureIds({ type: "artist", id: artistId }));
-  cliques.set(artistId, clique);
-  return clique;
-}
-
-function pickEdition(editions: ReleaseAudio[], clique: Set<number>, hopKind: GraphLinkKind): ReleaseAudio | null {
+function pickEdition(editions: ReleaseAudio[], artistId: number, hopKind: GraphLinkKind): ReleaseAudio | null {
   if (editions.length === 0) return null;
-  const carrying = editions.filter((edition) => editionCarries(edition, clique, hopKind));
+  const carrying = editions.filter((edition) => editionCarries(edition, artistId, hopKind));
   const pool = carrying.length > 0 ? carrying : editions;
   return [...pool].sort((a, b) => Number(b.main) - Number(a.main) || a.id - b.id)[0] ?? null;
 }
 
-function editionCarries(edition: ReleaseAudio, clique: Set<number>, hopKind: GraphLinkKind): boolean {
-  if (clique.size === 0) return edition.main;
-  const credits = edition.credits.filter((credit) => clique.has(credit.id));
+function editionCarries(edition: ReleaseAudio, artistId: number, hopKind: GraphLinkKind): boolean {
+  const credits = edition.credits.filter((credit) => credit.id === artistId);
   if (hopKind === "REMIXED") return credits.some((credit) => /\bremix\b/i.test(credit.role));
   if (hopKind === "PRIMARY_ON") {
     return (
       credits.some((credit) => credit.scope === "release" && (credit.role === "Main" || credit.role === "Primary")) ||
-      edition.tracklist.some((track) => track.artists.some((artist) => clique.has(artist.id)))
+      edition.tracklist.some((track) => track.artists.some((artist) => artist.id === artistId))
     );
   }
   return (
-    credits.length > 0 || edition.tracklist.some((track) => track.artists.some((artist) => clique.has(artist.id)))
+    credits.length > 0 || edition.tracklist.some((track) => track.artists.some((artist) => artist.id === artistId))
   );
 }
 
-function pickTrack(release: ReleaseAudio, clique: Set<number>, hopKind: GraphLinkKind | null): Track | null {
+function pickTrack(release: ReleaseAudio, artistId: number, hopKind: GraphLinkKind | null): Track | null {
   const listed = release.tracklist.filter((track) => track.title?.trim());
   if (listed.length === 0) {
     const title = release.title.trim();
     return title ? { position: "", title, duration: "", artists: [] } : null;
   }
-  if (clique.size === 0) return listed[0]!;
   const remix = hopKind === "REMIXED";
   const scored = listed
-    .map((track, order) => ({ track, order, score: trackScore(track, release.credits, clique, remix) }))
+    .map((track, order) => ({ track, order, score: trackScore(track, release.credits, artistId, remix) }))
     .filter((row) => row.score > 0)
     .sort((a, b) => b.score - a.score || a.order - b.order);
   return scored[0]?.track ?? listed[0]!;
 }
 
-function trackScore(track: Track, credits: Credit[], clique: Set<number>, remix: boolean): number {
+function trackScore(track: Track, credits: Credit[], artistId: number, remix: boolean): number {
   let score = 0;
-  if (track.artists.some((artist) => clique.has(artist.id))) score += 3;
+  if (track.artists.some((artist) => artist.id === artistId)) score += 3;
   const related = credits.filter(
-    (credit) => credit.scope === "track" && credit.track != null && titlesMatch(track.title, credit.track) && clique.has(credit.id),
+    (credit) => credit.scope === "track" && credit.track != null && titlesMatch(track.title, credit.track) && credit.id === artistId,
   );
   if (related.length > 0) score += 2;
   if (remix && related.some((credit) => /\bremix\b/i.test(credit.role))) score += 4;

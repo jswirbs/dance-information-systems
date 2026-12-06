@@ -12,14 +12,14 @@ import type {
 } from "../shared/types.js";
 import { neoLabel } from "./cypher.js";
 import { tracksForWalk } from "./pathTracks.js";
-import { closureIds, lookupName, resolveSeed } from "./queries.js";
-import { alignInteriorStops, joinWalks, type Walk } from "./walkJoin.js";
+import { resolveSeed } from "./queries.js";
+import { joinWalks, type Walk } from "./walkJoin.js";
 
 const RELS = "ISSUED|PRIMARY_ON|APPEARS_ON|REMIXED|ALIAS_OF|SUBLABEL_OF|MEMBER_OF";
 
 export class PathRequestError extends Error {
   constructor(
-    readonly code: "same_clique" | "same_release" | "need_stops",
+    readonly code: "same_artist" | "same_label" | "same_release" | "need_stops",
     message: string,
   ) {
     super(message);
@@ -51,18 +51,18 @@ type WalkLink = CatalogWalk["links"][number];
 const RANDOM_ATTEMPTS = 4;
 
 /**
- * Shortest catalog walk between stops, or a longer walk in a corridor around it.
- * Segments join on alias closure. Row `score` is the 1-based position along the walk.
+ * Shortest catalog walk between the stops, or a longer walk in a corridor around it.
+ * Row `score` is the 1-based position along the walk.
  */
 export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now(), avoid?: string): Promise<PathPayload> {
   if (stops.length < 2) throw new PathRequestError("need_stops", "at least two stops are required");
   stops = await Promise.all(stops.map(resolveSeed));
-  const closures = await Promise.all(stops.map((stop) => closureIds(stop)));
   for (let i = 0; i < stops.length; i += 1) {
     for (let j = i + 1; j < stops.length; j += 1) {
-      if (stops[i]!.type !== stops[j]!.type || !closures[i]!.some((id) => closures[j]!.includes(id))) continue;
+      if (stops[i]!.type !== stops[j]!.type || stops[i]!.id !== stops[j]!.id) continue;
       if (stops[i]!.type === "release") throw new PathRequestError("same_release", "stops are the same release");
-      throw new PathRequestError("same_clique", "stops share an alias clique");
+      if (stops[i]!.type === "label") throw new PathRequestError("same_label", "stops are the same label");
+      throw new PathRequestError("same_artist", "stops are the same artist");
     }
   }
 
@@ -73,12 +73,9 @@ export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now
     if (!pair) return empty;
     shortestSegments.push(pair);
   }
-  const anchors = await interiorAnchors(stops);
-  const align = (segments: CatalogWalk[]) => alignInteriorStops(segments, anchors, closures);
-  const shortestJoined = joinWalks(align(shortestSegments));
+  const shortestJoined = joinWalks(shortestSegments);
   if (!shortestJoined) return empty;
-  const shortestWalk = await attachTerminals(shortestJoined, stops);
-  if (kind !== "random") return toPayload(shortestWalk, shortestWalk.links.length, stops);
+  if (kind !== "random") return toPayload(shortestJoined, shortestJoined.links.length, stops);
 
   const attempts = avoid ? RANDOM_ATTEMPTS : 1;
   let different: { walk: CatalogWalk; fellBack: boolean } | null = null;
@@ -92,22 +89,21 @@ export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now
       chosen.push(randomized.walk);
       if (randomized.fallback) fellBack = true;
     }
-    const chosenJoined = joinWalks(align(chosen));
+    const chosenJoined = joinWalks(chosen);
     if (!chosenJoined) continue;
-    const walk = await attachTerminals(chosenJoined, stops);
-    const signature = walk.nodes.map((node) => keyOf(node)).join(">");
+    const signature = chosenJoined.nodes.map((node) => keyOf(node)).join(">");
     if (avoid != null && signature === avoid) {
-      repeated = { walk, fellBack };
+      repeated = { walk: chosenJoined, fellBack };
       continue;
     }
-    different = { walk, fellBack };
+    different = { walk: chosenJoined, fellBack };
     if (!fellBack) break;
   }
   const chosenWalk = different ?? repeated;
-  if (!chosenWalk) return toPayload(shortestWalk, shortestWalk.links.length, stops, "shortest");
+  if (!chosenWalk) return toPayload(shortestJoined, shortestJoined.links.length, stops, "shortest");
   return toPayload(
     chosenWalk.walk,
-    shortestWalk.links.length,
+    shortestJoined.links.length,
     stops,
     chosenWalk.fellBack ? "shortest" : undefined,
     different == null,
@@ -119,11 +115,7 @@ function emptyPath(): PathPayload {
 }
 
 async function shortestPair(from: Seed, to: Seed): Promise<CatalogWalk | null> {
-  const [startIds, endIds] = await Promise.all([closureIds(from), closureIds(to)]);
-  const [starts, ends] = await Promise.all([
-    describeIds(from.type, startIds),
-    describeIds(to.type, endIds),
-  ]);
+  const [starts, ends] = await Promise.all([describeIds(from.type, [from.id]), describeIds(to.type, [to.id])]);
   if (starts.length === 0 || ends.length === 0) return null;
   return bidirectionalShortest(starts, ends);
 }
@@ -458,8 +450,7 @@ async function neighborPool(hosts: WalkNode[]): Promise<SeenEdge[]> {
           genres: record.get("genres"),
           styles: record.get("styles"),
         });
-        // Alias edges stay only when the shortest path already used one. A detour
-        // through the alias clique is the same artist under other names.
+        // A longer walk keeps alias hops already on the shortest path and does not add more.
         if (srcId == null || !kind || !to || kind === "ALIAS_OF") continue;
         edges.push({ fromKey: `${type}:${srcId}`, to, kind, startId: asNumber(record.get("startId")) });
       }
@@ -639,68 +630,6 @@ function sample<T>(items: T[], count: number, random: () => number): T[] {
     [copy[index], copy[swap]] = [copy[swap]!, copy[index]!];
   }
   return copy.slice(0, count);
-}
-
-async function interiorAnchors(stops: Seed[]): Promise<WalkNode[]> {
-  const anchors = stops.map(
-    (stop): WalkNode => ({
-      type: stop.type,
-      id: stop.id,
-      name: "",
-      thumbUrl: null,
-      year: null,
-      country: null,
-      genres: [],
-      styles: [],
-    }),
-  );
-  for (let index = 1; index < stops.length - 1; index += 1) {
-    anchors[index] = await describe(stops[index]!);
-  }
-  return anchors;
-}
-
-async function attachTerminals(walk: CatalogWalk, stops: Seed[]): Promise<CatalogWalk> {
-  const first = stops[0]!;
-  const last = stops[stops.length - 1]!;
-  let nodes = [...walk.nodes];
-  let links = [...walk.links];
-  if (nodes[0] && (nodes[0].type !== first.type || nodes[0].id !== first.id)) {
-    const start = await describe(first);
-    links = [{ source: start, target: nodes[0], kind: "ALIAS_OF", startId: start.id }, ...links];
-    nodes = [start, ...nodes];
-  }
-  const end = nodes[nodes.length - 1];
-  if (end && (end.type !== last.type || end.id !== last.id)) {
-    const finish = await describe(last);
-    links = [...links, { source: end, target: finish, kind: "ALIAS_OF", startId: end.id }];
-    nodes = [...nodes, finish];
-  }
-  return { nodes, links };
-}
-
-async function describe(seed: Seed): Promise<WalkNode> {
-  const records = await withSession(async (session) => {
-    const field = seed.type === "release" ? "n.title" : "n.name";
-    const result = await session.run(
-      `MATCH (n:${neoLabel(seed.type)} {discogsId: $id})
-       RETURN ${field} AS name, n.thumbUrl AS thumbUrl, n.year AS year, n.country AS country,
-              n.genres AS genres, n.styles AS styles`,
-      { id: seed.id },
-    );
-    return result.records;
-  });
-  const record = records[0];
-  return {
-    type: seed.type,
-    id: seed.id,
-    name: record ? String(record.get("name")) : await lookupName(seed),
-    thumbUrl: record ? asString(record.get("thumbUrl")) : null,
-    year: record ? asNumber(record.get("year")) : null,
-    country: record ? asString(record.get("country")) : null,
-    genres: record ? asStrings(record.get("genres")) : [],
-    styles: record ? asStrings(record.get("styles")) : [],
-  };
 }
 
 function nodeFromProps(value: unknown): WalkNode | null {

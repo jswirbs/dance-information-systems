@@ -1,6 +1,6 @@
 import { asNumber, asString, withSession } from "../shared/db.js";
 import type { Credit, EntityType, PlaybackPayload, PlaybackRelease, Track, VideoLink } from "../shared/types.js";
-import { ARTIST_CLOSURE, parseJson } from "./cypher.js";
+import { parseJson } from "./cypher.js";
 
 const RELEASE_FIELDS = `e.discogsId AS id, coalesce(e.title, "") AS name, e.tracklist AS tracklist, e.credits AS credits, e.videos AS videos`;
 
@@ -17,8 +17,7 @@ export async function playbackFor(type: EntityType, id: number): Promise<Playbac
            RETURN ${RELEASE_FIELDS}
            ORDER BY ${LATEST}
            LIMIT 1`
-        : `${ARTIST_CLOSURE}
-           UNWIND closure AS artist
+        : `MATCH (artist:Artist {discogsId: $id})
            OPTIONAL MATCH (artist)-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)<-[:OF]-(e:Edition {discogsId: r.discogsId})
            RETURN ${RELEASE_FIELDS}
            ORDER BY ${LATEST}

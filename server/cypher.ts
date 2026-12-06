@@ -14,8 +14,3 @@ export function parseJson<T>(value: unknown, fallback: T): T {
     return fallback;
   }
 }
-
-/** Artist plus one undirected alias hop. Leaves `closure` in scope. */
-export const ARTIST_CLOSURE = `MATCH (seed:Artist {discogsId: $id})
-OPTIONAL MATCH (seed)-[:ALIAS_OF]-(alias:Artist)
-WITH [n IN collect(DISTINCT seed) + collect(DISTINCT alias) WHERE n IS NOT NULL] AS closure`;

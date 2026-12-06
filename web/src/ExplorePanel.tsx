@@ -1,29 +1,31 @@
-import type { EntityType, RelatedRow, SearchHit } from "../../shared/types";
+import { useEffect } from "react";
+import type { EntityType, ExploreMode, RelatedRow, SearchHit } from "../../shared/types";
 import { Ellipsis } from "./ellipsis";
 import { HoverTip, useDelayedTip } from "./tooltip";
 import { ScrollList, Thumb } from "./ui";
 
-const TARGETS: EntityType[] = ["artist", "label", "release"];
-
 export function ExplorePanel({
   seeds,
-  target,
+  mode,
   rows,
   error,
   loading,
   onRemoveSeed,
-  onTarget,
+  onMode,
   onOpen,
+  onHighlight,
 }: {
   seeds: SearchHit[];
-  target: EntityType;
+  mode: ExploreMode;
   rows: RelatedRow[];
   error: string | null;
   loading: boolean;
   onRemoveSeed: (seed: SearchHit) => void;
-  onTarget: (target: EntityType) => void;
+  onMode: (mode: ExploreMode) => void;
   onOpen: (type: EntityType, id: number) => void;
+  onHighlight?: (id: string | null) => void;
 }) {
+  useEffect(() => () => onHighlight?.(null), [onHighlight]);
   const showRelated = seeds.length > 0 || rows.length > 0;
   return (
     <>
@@ -45,12 +47,13 @@ export function ExplorePanel({
       {showRelated && (
         <>
           <hr className="path-rule" />
-          <div className="toggle" role="tablist">
-            {TARGETS.map((item) => (
-              <button key={item} type="button" role="tab" aria-selected={target === item} onClick={() => onTarget(item)}>
-                related {item}s
-              </button>
-            ))}
+          <div className="toggle" role="tablist" aria-label="Explore">
+            <button type="button" role="tab" aria-selected={mode === "connections"} onClick={() => onMode("connections")}>
+              Connections
+            </button>
+            <button type="button" role="tab" aria-selected={mode === "related"} onClick={() => onMode("related")}>
+              {relatedLabel(seeds)}
+            </button>
           </div>
           {error && <p className="error">{error}</p>}
           {loading && !error && (
@@ -61,9 +64,20 @@ export function ExplorePanel({
           )}
           {rows.length > 0 && (
             <ScrollList count={rows.length}>
-              <ul className="rows related-rows">
+              <ul
+                className="rows related-rows"
+                onPointerOver={(event) => {
+                  const id = graphIdFrom(event.target);
+                  if (id) onHighlight?.(id);
+                }}
+                onPointerOut={(event) => {
+                  const next = event.relatedTarget;
+                  if (next instanceof Node && event.currentTarget.contains(next) && graphIdFrom(next)) return;
+                  onHighlight?.(null);
+                }}
+              >
                 {rows.map((row) => (
-                  <li key={`${row.type}:${row.id}`}>
+                  <li key={`${row.type}:${row.id}`} data-graph-id={`${row.type}:${row.id}`}>
                     <button type="button" onClick={() => onOpen(row.type, row.id)}>
                       <Thumb url={row.thumbUrl} name={row.name} type={row.type} />
                       <span className="row-copy">
@@ -86,6 +100,17 @@ export function ExplorePanel({
       )}
     </>
   );
+}
+
+function graphIdFrom(target: EventTarget | null): string | null {
+  if (!(target instanceof Element)) return null;
+  return target.closest<HTMLElement>("[data-graph-id]")?.dataset.graphId ?? null;
+}
+
+function relatedLabel(seeds: SearchHit[]): string {
+  const type = seeds[0]?.type;
+  if (type && seeds.every((seed) => seed.type === type)) return `Related ${type}s`;
+  return "Related";
 }
 
 function ScoreMark({ value, note }: { value: number; note: string }) {

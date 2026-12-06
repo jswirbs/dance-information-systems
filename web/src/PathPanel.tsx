@@ -415,7 +415,7 @@ function emptyCopy(
 }
 
 export function pathProblemTitle(error: string | null): string | null {
-  if (error === "same_clique") return "Those are the same artist (aliases).";
+  if (error === "same_artist") return "That artist is already the other stop.";
   if (error === "same_label") return "That label is already the other stop.";
   if (error === "same_release") return "That release is already the other stop.";
   if (error === "timeout") return "The path search timed out.";

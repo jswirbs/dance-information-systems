@@ -2,12 +2,12 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../shared/constants.js";
-import type { EntityType, PathKind, Seed } from "../shared/types.js";
+import type { EntityType, ExploreMode, PathKind, Seed } from "../shared/types.js";
 import { graphFor } from "./graph.js";
 import { ensureImage } from "./images.js";
 import { catalogPath, isQueryTimeout, PathRequestError } from "./path.js";
 import { playbackFor } from "./playback.js";
-import { entityDetail, related, search } from "./queries.js";
+import { entityDetail, exploreRows, search } from "./queries.js";
 import { searchYouTube } from "./youtube.js";
 
 const app = new Hono();
@@ -20,10 +20,10 @@ app.get("/api/search", async (c) => {
 app.post("/api/related", async (c) => {
   const body = await c.req.json().catch(() => null);
   const seeds = parseSeeds(body?.seeds);
-  const target = parseType(body?.target);
-  if (!seeds || !target) return c.json({ error: "seeds and target are required" }, 400);
-  const limit = clamp(body?.limit, 25);
-  return c.json(await related(seeds, target, limit));
+  const mode = parseMode(body?.mode);
+  if (!seeds || !mode) return c.json({ error: "seeds and mode are required" }, 400);
+  const limit = clampRange(body?.limit, 25, 1, MAX_NODE_CAP);
+  return c.json(await exploreRows(seeds, mode, limit));
 });
 
 app.post("/api/path", async (c) => {
@@ -45,10 +45,10 @@ app.post("/api/path", async (c) => {
 app.post("/api/graph", async (c) => {
   const body = await c.req.json().catch(() => null);
   const seeds = parseSeeds(body?.seeds);
-  const target = parseType(body?.target);
-  if (!seeds || !target) return c.json({ error: "seeds and target are required" }, 400);
+  const mode = parseMode(body?.mode);
+  if (!seeds || !mode) return c.json({ error: "seeds and mode are required" }, 400);
   const nodeCap = clampRange(body?.nodeCap, DEFAULT_NODE_CAP, MIN_NODE_CAP, MAX_NODE_CAP);
-  return c.json(await graphFor(seeds, target, nodeCap));
+  return c.json(await graphFor(seeds, mode, nodeCap));
 });
 
 app.get("/api/entities/:type/:id/playback", async (c) => {
@@ -87,6 +87,10 @@ serve({ fetch: app.fetch, port, hostname }, () => {
   console.log(`API listening on http://${hostname}:${port}`);
 });
 
+function parseMode(value: unknown): ExploreMode | null {
+  return value === "connections" || value === "related" ? value : null;
+}
+
 function parseType(value: unknown): EntityType | null {
   return value === "artist" || value === "label" || value === "release" ? value : null;
 }
@@ -113,10 +117,6 @@ function parseSeedList(value: unknown, min: number): Seed[] | null {
 
 function parsePathKind(value: unknown): PathKind | null {
   return value === "shortest" || value === "random" ? value : null;
-}
-
-function clamp(value: unknown, fallback: number): number {
-  return clampRange(value, fallback, 1, 50);
 }
 
 function clampRange(value: unknown, fallback: number, min: number, max: number): number {
