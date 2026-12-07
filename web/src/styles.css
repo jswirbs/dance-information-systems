@@ -179,7 +179,7 @@ main {
   line-height: 1;
 }
 
-.hits > li > button, .rows > li > button, .chip, .toggle button {
+.hits > li > button, .rows > li > button, .chip button, .toggle button {
   background: var(--bg);
   border: 0;
   cursor: pointer;
@@ -254,7 +254,17 @@ main {
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 
-.chip { border: 1px solid var(--line); padding: 2px 6px; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.chip button { padding: 2px 6px; }
+.chip .chip-name { padding-right: 2px; }
+.chip .chip-x { padding-left: 2px; }
+.chip.on { font-weight: bold; }
 
 .toggle {
   display: flex;
@@ -767,8 +777,21 @@ main {
 .graph-frame {
   position: absolute;
   inset: 0;
+  z-index: 1;
   /* A long-press opens the node menu. Without this, the browser shows its own callout. */
   -webkit-touch-callout: none;
+}
+/* float-tooltip pins the label to the pointer and drops it 21px, onto the expand button.
+   translate stacks on that transform and lifts the label 14px above the pointer, leaving the
+   library's horizontal shift alone. It already flips above near the bottom of the canvas
+   (no "21px)" in the transform). .tip-below keeps the drop when the top of the frame is
+   too close for the label to fit. The label paints over the play and expand buttons.
+   The frame's own layer keeps it under the settings control, which sits outside the frame. */
+.graph-frame .float-tooltip-kap {
+  z-index: 3;
+}
+.graph-frame .float-tooltip-kap[style*="21px)"]:not(.tip-below) {
+  translate: 0 calc(-100% - 21px - 14px);
 }
 .graph-play,
 .graph-expand {

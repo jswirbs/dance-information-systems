@@ -11,6 +11,7 @@ import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload } from
 import { usePref } from "./prefs";
 import { EntityPlayButton } from "./EntityPlay";
 import { PATH_SOURCE, usePlayer } from "./player";
+import { NodeContextMenu, placeNodeMenu, type NodeMenuState } from "./nodeMenu";
 import { Popover } from "./Popover";
 import { THEME_MOTION_MS, readLivePalette, useTheme, type ThemePalette } from "./theme";
 
@@ -28,15 +29,6 @@ type PlainGraph = { nodes: GraphNode[]; links: GraphLink[] };
 type ExploreLayout = "proximity" | "rings";
 type GraphLayout = ExploreLayout | "path";
 type Strength = number | ((...args: never[]) => number);
-
-type NodeMenu = {
-  name: string;
-  seed: boolean;
-  entityType: EntityType;
-  discogsId: number;
-  left: number;
-  top: number;
-};
 
 type HoldMenu = {
   pointerId: number;
@@ -165,7 +157,7 @@ export function GraphView({
   const frameRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  const [menu, setMenu] = useState<NodeMenu | null>(null);
+  const [menu, setMenu] = useState<NodeMenuState | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [visible, setVisible] = usePref(VISIBLE_PREF, DEFAULT_VISIBLE, parseVisible, serializeVisible);
   const [exploreLayout, setExploreLayout] = usePref<ExploreLayout>(LAYOUT_PREF, "proximity", parseLayout, (value) => value);
@@ -742,19 +734,50 @@ export function GraphView({
     };
   }, []);
 
+  // The label is placed under the pointer during the graph's animation frame. Check on the
+  // next frame, once its height is known, and keep that placement only when raising the
+  // label would clip it at the top of the frame. See .float-tooltip-kap in styles.css.
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    let frameId = 0;
+    const placeTip = (event: PointerEvent) => {
+      cancelAnimationFrame(frameId);
+      const y = event.clientY;
+      frameId = requestAnimationFrame(() => {
+        const tip = frame.querySelector(".float-tooltip-kap");
+        if (!(tip instanceof HTMLElement) || tip.offsetHeight === 0) return;
+        const room = y - frame.getBoundingClientRect().top;
+        tip.classList.toggle("tip-below", room < tip.offsetHeight + 16);
+      });
+    };
+    frame.addEventListener("pointermove", placeTip);
+    return () => {
+      cancelAnimationFrame(frameId);
+      frame.removeEventListener("pointermove", placeTip);
+    };
+  }, []);
+
   function openNodeMenu(node: DrawNode, clientX: number, clientY: number) {
     setOpen(false);
-    setMenu({
-      name: node.name,
-      seed: node.seed,
-      entityType: node.entityType,
-      discogsId: node.discogsId,
-      ...menuPosition(
+    setMenu(
+      placeNodeMenu(
+        {
+          name: node.name,
+          seed: node.seed,
+          entityType: node.entityType,
+          discogsId: node.discogsId,
+        },
         clientX,
         clientY,
-        menuHeight(onToggleSeed != null, onReplaceSeed != null && !node.seed, onExploreNode != null, onStartPath != null),
+        {
+          seed: onToggleSeed != null,
+          replace: onReplaceSeed != null && !node.seed,
+          explore: onExploreNode != null,
+          path: onStartPath != null,
+        },
       ),
-    });
+    );
   }
   openMenuRef.current = openNodeMenu;
   nodeAtPointer.current = nodeUnderPointer;
@@ -1067,87 +1090,15 @@ export function GraphView({
           </div>
         )}
       </div>
-      <Popover open={menu != null} onClose={closeMenu} className="context-menu" role="menu" style={menu ? { left: menu.left, top: menu.top } : undefined}>
-        {menu && (
-          <>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                void navigator.clipboard.writeText(menu.name);
-                setMenu(null);
-              }}
-            >
-              Copy text
-            </button>
-            {onExploreNode && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  onExploreNode({
-                    entityType: menu.entityType,
-                    discogsId: menu.discogsId,
-                    name: menu.name,
-                  });
-                  setMenu(null);
-                }}
-              >
-                Explore this node
-              </button>
-            )}
-            {onToggleSeed && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  onToggleSeed({
-                    entityType: menu.entityType,
-                    discogsId: menu.discogsId,
-                    name: menu.name,
-                    seed: menu.seed,
-                  });
-                  setMenu(null);
-                }}
-              >
-                {menu.seed ? "Remove seed" : "Add seed"}
-              </button>
-            )}
-            {onReplaceSeed && !menu.seed && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  onReplaceSeed({
-                    entityType: menu.entityType,
-                    discogsId: menu.discogsId,
-                    name: menu.name,
-                  });
-                  setMenu(null);
-                }}
-              >
-                {seedCount > 1 ? "Replace seeds" : "Replace seed"}
-              </button>
-            )}
-            {onStartPath && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  onStartPath({
-                    entityType: menu.entityType,
-                    discogsId: menu.discogsId,
-                    name: menu.name,
-                  });
-                  setMenu(null);
-                }}
-              >
-                Start path from here
-              </button>
-            )}
-          </>
-        )}
-      </Popover>
+      <NodeContextMenu
+        menu={menu}
+        onClose={closeMenu}
+        seedCount={seedCount}
+        onToggleSeed={onToggleSeed}
+        onReplaceSeed={onReplaceSeed}
+        onExploreNode={onExploreNode}
+        onStartPath={onStartPath}
+      />
     </>
   );
 }
@@ -2107,20 +2058,6 @@ function labelRank(node: DrawNode, hoverId: string | null, selectedId: string | 
 
 function overlaps(a: Box, b: Box, pad: number): boolean {
   return a.x - pad < b.x + b.w && a.x + a.w + pad > b.x && a.y - pad < b.y + b.h && a.y + a.h + pad > b.y;
-}
-
-function menuHeight(seedAction: boolean, replaceAction: boolean, exploreAction: boolean, startPathAction: boolean): number {
-  const items = 1 + (exploreAction ? 1 : 0) + (seedAction ? 1 : 0) + (replaceAction ? 1 : 0) + (startPathAction ? 1 : 0);
-  return items * 32;
-}
-
-function menuPosition(x: number, y: number, height = 64) {
-  const width = 196;
-  const margin = 8;
-  return {
-    left: Math.max(margin, Math.min(x, window.innerWidth - width - margin)),
-    top: Math.max(margin, Math.min(y, window.innerHeight - height - margin)),
-  };
 }
 
 function GearIcon() {

@@ -495,6 +495,14 @@ export function App() {
     });
   }
 
+  function toggleSeed(node: { entityType: EntityType; discogsId: number; name: string; seed: boolean }) {
+    if (node.seed) {
+      removeSeed(nodeHit(node));
+      return;
+    }
+    addSeed(nodeHit(node));
+  }
+
   const cachedOpen = open ? cachedDetail(refKey(open)) : undefined;
   // The detail state can still belong to the mode we just left. Prefer the cache for this open ref, and don't show either over the missing view.
   const visibleDetail = missing
@@ -619,6 +627,10 @@ export function App() {
               }
               onOpen={openDetail}
               onHighlight={setListHoverId}
+              selectedId={selectedId}
+              onToggleSeed={toggleSeed}
+              onReplaceSeed={(node) => replaceSeed(nodeHit(node))}
+              onStartPath={startPath}
             />
           ) : (
             <PathPanel
@@ -664,13 +676,7 @@ export function App() {
               growth={growth}
               growthKey={exploreKey}
               onGrowth={rememberGrowth}
-              onToggleSeed={(node) => {
-                if (node.seed) {
-                  removeSeed(nodeHit(node));
-                  return;
-                }
-                addSeed(nodeHit(node));
-              }}
+              onToggleSeed={toggleSeed}
               onReplaceSeed={(node) => replaceSeed(nodeHit(node))}
               relatedType={exploreMode === "related" ? (nav.explore.related ?? seeds[0]?.type) : undefined}
               exploreMode={exploreMode}

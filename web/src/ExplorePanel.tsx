@@ -1,6 +1,7 @@
-import { useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { EntityType, ExploreMode, RelatedRow, SearchHit } from "../../shared/types";
 import { Ellipsis } from "./ellipsis";
+import { NodeContextMenu, placeNodeMenu, type NodeMenuState } from "./nodeMenu";
 import { HoverTip, useDelayedTip, useOverflowTitle } from "./tooltip";
 import { ScrollList, Thumb } from "./ui";
 
@@ -16,6 +17,10 @@ export function ExplorePanel({
   onRelated,
   onOpen,
   onHighlight,
+  selectedId = null,
+  onToggleSeed,
+  onReplaceSeed,
+  onStartPath,
 }: {
   seeds: SearchHit[];
   mode: ExploreMode;
@@ -28,24 +33,60 @@ export function ExplorePanel({
   onRelated: (type: EntityType) => void;
   onOpen: (type: EntityType, id: number) => void;
   onHighlight?: (id: string | null) => void;
+  selectedId?: string | null;
+  onToggleSeed?: (node: { entityType: EntityType; discogsId: number; name: string; seed: boolean }) => void;
+  onReplaceSeed?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
+  onStartPath?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
 }) {
+  const [menu, setMenu] = useState<NodeMenuState | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
   useEffect(() => () => onHighlight?.(null), [onHighlight]);
   const showRelated = seeds.length > 0 || rows.length > 0;
+
+  function openRowMenu(row: RelatedRow, x: number, y: number) {
+    const seed = seeds.some((item) => item.type === row.type && item.id === row.id);
+    setMenu(
+      placeNodeMenu(
+        { name: row.name, seed, entityType: row.type, discogsId: row.id },
+        x,
+        y,
+        {
+          seed: onToggleSeed != null,
+          replace: onReplaceSeed != null && !seed,
+          explore: false,
+          path: onStartPath != null,
+        },
+      ),
+    );
+  }
   return (
     <>
       {seeds.length > 0 && (
         <div className="chips">
-          {seeds.map((seed) => (
-            <button
-              key={`${seed.type}:${seed.id}`}
-              type="button"
-              className={`chip ${seed.type}`}
-              onClick={() => onRemoveSeed(seed)}
-            >
-              {seed.name || "…"}
-              <span aria-hidden="true"> ×</span>
-            </button>
-          ))}
+          {seeds.map((seed) => {
+            const selected = selectedId === `${seed.type}:${seed.id}`;
+            return (
+              <div key={`${seed.type}:${seed.id}`} className={`chip ${seed.type}${selected ? " on" : ""}`}>
+                <button
+                  type="button"
+                  className="chip-name"
+                  aria-current={selected ? "true" : undefined}
+                  onClick={() => onOpen(seed.type, seed.id)}
+                >
+                  {seed.name || "…"}
+                </button>
+                <button
+                  type="button"
+                  className="chip-x"
+                  aria-label={`Remove ${seed.name || "seed"}`}
+                  title="Remove seed"
+                  onClick={() => onRemoveSeed(seed)}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
         </div>
       )}
       {showRelated && (
@@ -94,7 +135,14 @@ export function ExplorePanel({
                 }}
               >
                 {rows.map((row) => (
-                  <li key={`${row.type}:${row.id}`} data-graph-id={`${row.type}:${row.id}`}>
+                  <li
+                    key={`${row.type}:${row.id}`}
+                    data-graph-id={`${row.type}:${row.id}`}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      openRowMenu(row, event.clientX, event.clientY);
+                    }}
+                  >
                     <button type="button" onClick={() => onOpen(row.type, row.id)}>
                       <Thumb url={row.thumbUrl} name={row.name} type={row.type} />
                       <span className="row-copy">
@@ -115,6 +163,14 @@ export function ExplorePanel({
           )}
         </>
       )}
+      <NodeContextMenu
+        menu={menu}
+        onClose={closeMenu}
+        seedCount={seeds.length}
+        onToggleSeed={onToggleSeed}
+        onReplaceSeed={onReplaceSeed}
+        onStartPath={onStartPath}
+      />
     </>
   );
 }
