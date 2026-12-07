@@ -383,6 +383,7 @@ export function Detail({
             id={record.editionId ?? record.id}
             name={record.name}
             record={record}
+            titled
           />
         </div>
       </div>
@@ -602,7 +603,7 @@ function AboutPiece({ run, onMention }: { run: AboutRun; onMention: (mention: Ab
 
 function DiscogsLink({ href }: { href: string }) {
   return (
-    <a className="discogs-link" href={href} target="_blank" rel="noreferrer" aria-label="Discogs">
+    <a className="discogs-link" href={href} target="_blank" rel="noreferrer" aria-label="Open on Discogs" title="Open on Discogs">
       <SiteIcon id="discogs" />
     </a>
   );

@@ -760,17 +760,22 @@ main {
 }
 
 .graph-frame { position: absolute; inset: 0; }
-.graph-play {
+.graph-play,
+.graph-expand {
   position: absolute;
-  z-index: 1;
   width: 22px;
   height: 22px;
 }
-.graph-play .play-toggle {
+.graph-expand { z-index: 1; }
+.graph-play { z-index: 2; }
+.graph-play .play-toggle,
+.graph-expand .play-toggle {
   width: 22px;
   height: 22px;
 }
-.graph-play .play-toggle svg { width: 11px; height: 11px; }
+.graph-play .play-toggle svg,
+.graph-expand .play-toggle svg { width: 11px; height: 11px; }
+.graph-expand .play-toggle[aria-disabled="true"] { opacity: 0.4; cursor: default; }
 .graph-loading {
   position: absolute;
   inset: 0;

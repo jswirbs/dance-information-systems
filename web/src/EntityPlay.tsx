@@ -41,12 +41,14 @@ export function EntityPlayButton({
   name = "",
   record = null,
   className,
+  titled = false,
 }: {
   type: EntityType;
   id: number;
   name?: string;
   record?: EntityDetail | null;
   className?: string;
+  titled?: boolean;
 }) {
   const local = useMemo(() => {
     if (type !== "release" || record?.type !== "release" || (record.id !== id && record.editionId !== id)) return null;
@@ -149,6 +151,7 @@ export function EntityPlayButton({
       busy={busy}
       error={error}
       retry={retry}
+      titled={titled}
       onToggle={() => void toggle()}
     />
   );

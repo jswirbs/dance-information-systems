@@ -49,6 +49,8 @@ export const api = {
     postJson<RelatedRow[]>("/api/related", { seeds, mode, limit }),
   graph: (seeds: Seed[], mode: ExploreMode, nodeCap: number) =>
     postJson<GraphPayload>("/api/graph", { seeds, mode, nodeCap }),
+  expand: (type: EntityType, id: number, present: Seed[], limit = 8) =>
+    postJson<GraphPayload>("/api/expand", { type, id, present, limit }),
   path: (stops: Seed[], kind: PathKind, seed: number, avoid?: string) =>
     postJson<PathPayload>("/api/path", { stops, kind, seed, ...(avoid ? { avoid } : {}) }),
   youtubeSearch: (q: string) => getJson<{ videoId: string | null; searchUrl: string }>(`/api/youtube-search?q=${encodeURIComponent(q)}`),

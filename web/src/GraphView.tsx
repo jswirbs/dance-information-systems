@@ -1,7 +1,8 @@
 import { forceCollide, forceRadial } from "d3-force";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import ForceGraph2D, { type ForceGraphMethods } from "react-force-graph-2d";
 import { ThinkingOrb } from "thinking-orbs";
+import { api } from "./api";
 import { orbGravity } from "./cursor";
 import { keepSeedComponent } from "../../shared/connected";
 import { MAX_NODE_CAP, MIN_NODE_CAP } from "../../shared/constants";
@@ -21,6 +22,7 @@ type SimLink = {
 };
 
 type SimGraph = { nodes: DrawNode[]; links: SimLink[] };
+type Growth = { base: GraphPayload | null; extra: GraphPayload; exhausted: Set<string> };
 type PlainGraph = { nodes: GraphNode[]; links: GraphLink[] };
 type ExploreLayout = "proximity" | "rings";
 type GraphLayout = ExploreLayout | "path";
@@ -62,12 +64,17 @@ const SEED_GAP = 200;
 const FAN_GAP = 34;
 // Related peers sit a little farther out than the raw similarity curve.
 const RELATED_DISTANCE_SCALE = 1.25;
+// How far two labels push apart, and how hard. Short of the issued-release spring, so a release stays with its label.
+const LABEL_REACH = 120;
+const LABEL_PUSH = 14;
+const EXPAND_BATCH = 8;
 const DIM_ALPHA = 0.14;
 const SELECTED_DIM_ALPHA = 0.32;
 const LABEL_FONT = 11;
 const LAYOUT_KEY = "graph-explore-layout";
 const FADE_TAU = 110;
 const FADE_SNAP = 0.02;
+const EMPTY_GRAPH: GraphPayload = { nodes: [], links: [] };
 const PLAY_BUTTON = 22;
 // Graph units. The play button sits this far off the node, matching the label.
 const LABEL_GAP = 4;
@@ -173,6 +180,11 @@ export function GraphView({
   const focusedId = useRef<string | null>(null);
   // The neighborhood last framed. A selection that arrives with that graph is not a zoom target.
   const drawnGraph = useRef<SimGraph | null>(null);
+  // Nodes and frame last fitted. An expand only adds nodes, so the camera stays where the user left it.
+  const framedNodes = useRef<Set<string>>(new Set());
+  const framedSize = useRef({ width: 0, height: 0 });
+  const framedLayout = useRef<GraphLayout | null>(null);
+  const heldCamera = useRef<{ zoom: number; x: number; y: number } | null>(null);
   const labelIds = useRef<Set<string> | null>(null);
   const hoverRef = useRef<string | null>(null);
   // List hover, when that entity is actually drawn. Graph pointer hover still wins.
@@ -184,7 +196,13 @@ export function GraphView({
   const pointer = useRef({ x: 0, y: 0 });
   const hoverClear = useRef<number | null>(null);
   const playRef = useRef<HTMLDivElement>(null);
+  const expandRef = useRef<HTMLDivElement>(null);
   const [hoverNode, setHoverNode] = useState<DrawNode | null>(null);
+  // Extra nodes from the hover expand button. Tied to the payload they were added to,
+  // so a new seed graph starts clean without a frame of the previous expansion.
+  const [growth, setGrowth] = useState<Growth>({ base: null, extra: EMPTY_GRAPH, exhausted: new Set() });
+  const expandingRef = useRef<string | null>(null);
+  const [expandingId, setExpandingId] = useState<string | null>(null);
   const nodeAlpha = useRef(new Map<string, number>());
   const linkAlpha = useRef(new Map<string, number>());
   const fadeClock = useRef(0);
@@ -221,12 +239,14 @@ export function GraphView({
     nowPlaying.current.link = null;
   }
 
+  const extra = layout !== "path" && growth.base === payload ? growth.extra : EMPTY_GRAPH;
+  const shown = useMemo(() => mergePayload(payload, extra), [payload, extra]);
   const projected = useMemo(() => {
-    const graph = projectGraph(payload, visible);
+    const graph = projectGraph(shown, visible);
     // Hiding releases drops the only edge between an artist and a label. Keep the component that still touches a seed.
     if (layout === "path") return graph;
     return keepSeedComponent(graph.nodes, graph.links);
-  }, [payload, visible, layout]);
+  }, [shown, visible, layout]);
   const data = useMemo(() => {
     const signature = activeLayout === "path" ? orderedSignature(projected) : graphSignature(projected);
     const store = graphStore.current;
@@ -277,9 +297,12 @@ export function GraphView({
   }, []);
 
   useEffect(() => {
-    if (!ready || activeLayout === "path") return;
+    if (!ready) return;
     const graph = ref.current;
     if (!graph) return;
+    // Label repulsion is a proximity concern. Rings and the path layout space nodes on their own.
+    if (activeLayout !== "proximity") putForce(graph, "labelSpread", null);
+    if (activeLayout === "path") return;
     // Rings hold their shape with a positioning force, so link strength stays low.
     const linkForce = asForce(graph.d3Force("link"));
     const chargeForce = asForce(graph.d3Force("charge"));
@@ -302,6 +325,9 @@ export function GraphView({
       writeStrength(centerForce, 1);
       putForce(graph, "radial", null);
       putForce(graph, "collide", forceCollide<DrawNode>(14));
+      // A pairwise push between labels only. A stronger charge on every node would also
+      // peel releases off the label they were issued by.
+      putForce(graph, "labelSpread", forceLabelSpread());
     }
     graph.d3ReheatSimulation();
   }, [data, ready, activeLayout, relatedType, exploreMode]);
@@ -331,16 +357,48 @@ export function GraphView({
     graph.centerAt(node.x, node.y, 500);
   }, [selectedId, data, ready, activeLayout]);
 
+  // Snapshot before the graph child applies the new data. That update refits by node count
+  // during the child render, which is before the effect below can read the camera.
+  const sizeChanged = framedSize.current.width !== size.width || framedSize.current.height !== size.height;
+  const layoutChanged = framedLayout.current !== activeLayout;
+  const holdCamera =
+    activeLayout !== "path" && ready && data.nodes.length > 0 && !sizeChanged && !layoutChanged && keepsFramedNodes(framedNodes.current, data.nodes);
+  if (holdCamera && ref.current) {
+    const zoom = ref.current.zoom();
+    const center = ref.current.centerAt();
+    heldCamera.current = typeof zoom === "number" && center ? { zoom, x: center.x, y: center.y } : null;
+  } else {
+    heldCamera.current = null;
+  }
+
   useLayoutEffect(() => {
     if (activeLayout === "path" || !ready || data.nodes.length === 0) return;
-    const framed = fitNeighborhood(ref.current, size.width, size.height);
+    const graph = ref.current;
+    if (!graph) return;
+    const hold = heldCamera.current;
+    framedNodes.current = new Set(data.nodes.map((node) => node.id));
+    framedSize.current = { width: size.width, height: size.height };
+    framedLayout.current = activeLayout;
+    if (hold) {
+      // The library may already have zoomed to fit the larger node count. Put the view back.
+      graph.zoom(hold.zoom, 0);
+      graph.centerAt(hold.x, hold.y, 0);
+      const soon = window.setTimeout(() => {
+        const live = ref.current;
+        if (!live) return;
+        live.zoom(hold.zoom, 0);
+        live.centerAt(hold.x, hold.y, 0);
+      }, 50);
+      return () => window.clearTimeout(soon);
+    }
+    const framed = fitNeighborhood(graph, size.width, size.height);
     // The graph library applies its own zoom just after mount. Put the same frame back; don't follow the simulation.
     const soon = window.setTimeout(() => {
-      const graph = ref.current;
-      if (!graph || !framed) return;
-      if (Math.abs(graph.zoom() - framed.scale) <= 0.015) return;
-      graph.zoom(framed.scale, 0);
-      graph.centerAt(framed.x, framed.y, 0);
+      const live = ref.current;
+      if (!live || !framed) return;
+      if (Math.abs(live.zoom() - framed.scale) <= 0.015) return;
+      live.zoom(framed.scale, 0);
+      live.centerAt(framed.x, framed.y, 0);
     }, 50);
     return () => window.clearTimeout(soon);
   }, [activeLayout, ready, data, size.width, size.height]);
@@ -405,15 +463,21 @@ export function GraphView({
     if (!node) return;
     let frame = 0;
     const place = () => {
-      const element = playRef.current;
+      const play = playRef.current;
       const graph = ref.current;
-      if (!element || !graph || node.x == null || node.y == null || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return;
+      if (!play || !graph || node.x == null || node.y == null || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return;
       const point = graph.graph2ScreenCoords(node.x, node.y);
       const radius = (node.seed ? 8 : 5) * graph.zoom();
       const gap = LABEL_GAP * graph.zoom();
-      element.style.left = `${point.x - radius - gap - PLAY_BUTTON}px`;
-      element.style.top = `${point.y - PLAY_BUTTON / 2}px`;
-      element.style.visibility = "visible";
+      play.style.left = `${point.x - radius - gap - PLAY_BUTTON}px`;
+      play.style.top = `${point.y - PLAY_BUTTON / 2}px`;
+      play.style.visibility = "visible";
+      const expand = expandRef.current;
+      if (expand) {
+        expand.style.left = `${point.x - PLAY_BUTTON / 2}px`;
+        expand.style.top = `${point.y + radius + gap}px`;
+        expand.style.visibility = "visible";
+      }
     };
     place();
     const tick = () => {
@@ -493,6 +557,64 @@ export function GraphView({
     return best;
   }
 
+  function holdChrome() {
+    hoverLock.current = true;
+    cancelHoverClear();
+  }
+
+  function leaveChrome(event: ReactPointerEvent) {
+    hoverLock.current = false;
+    const ontoGraph = event.relatedTarget instanceof Node && frameRef.current?.contains(event.relatedTarget);
+    if (!ontoGraph) {
+      const node = hoverNode;
+      if (node && pointerHitsNode(event.clientX, event.clientY, node)) {
+        cancelHoverClear();
+        return;
+      }
+      releaseHover();
+      return;
+    }
+    // The leave point can sit just outside a hit circle, or still inside the
+    // node that owns this button, while the pointer is traveling onto another
+    // node. Force-graph reports hover from its own animation frame, and only
+    // when the node under the pointer changes. Retarget after this move lands,
+    // or a clear queued here drops the node the graph just reported and will
+    // not report again.
+    requestAnimationFrame(() => {
+      if (hoverLock.current) return;
+      const landed = nodeUnderPointer(pointer.current.x, pointer.current.y);
+      if (landed) {
+        holdHover(landed);
+        return;
+      }
+      releaseHover();
+    });
+  }
+
+  async function expandNode(node: DrawNode) {
+    if (!payload || !shown || expandingRef.current) return;
+    if (expandSpent(growth, payload, node.id)) return;
+    expandingRef.current = node.id;
+    setExpandingId(node.id);
+    try {
+      const present = shown.nodes.map((item) => ({ type: item.entityType, id: item.discogsId }));
+      const added = await api.expand(node.entityType, node.discogsId, present, EXPAND_BATCH);
+      setGrowth((current) => {
+        const prior = current.base === payload ? current : { base: payload, extra: EMPTY_GRAPH, exhausted: new Set<string>() };
+        const exhausted = new Set(prior.exhausted);
+        // A short page is the end of that node's ordered neighbors.
+        if (added.nodes.length < EXPAND_BATCH) exhausted.add(node.id);
+        // Keep links that touch the graph already on screen. Those ends are not in the extra set yet.
+        return { base: payload, extra: appendPayload(prior.extra, added), exhausted };
+      });
+    } catch {
+      // A failed lookup leaves the button ready for another try.
+    } finally {
+      expandingRef.current = null;
+      setExpandingId(null);
+    }
+  }
+
   function holdHover(node: DrawNode) {
     cancelHoverClear();
     const same = hoverRef.current === node.id;
@@ -568,7 +690,10 @@ export function GraphView({
     const away = (event: PointerEvent) => {
       pointer.current = { x: event.clientX, y: event.clientY };
       const target = event.target;
-      if (target instanceof Node && (frame.contains(target) || playRef.current?.contains(target))) {
+      if (
+        target instanceof Node &&
+        (frame.contains(target) || playRef.current?.contains(target) || expandRef.current?.contains(target))
+      ) {
         pointerInside.current = true;
         return;
       }
@@ -727,6 +852,11 @@ export function GraphView({
               // itself is HTML, so the hit area only has to meet its right edge.
               const edge = radius + LABEL_GAP;
               if (edge > NODE_HIT) context.rect(x - edge, y - button / 2, edge - NODE_HIT, button);
+              // A bridge down to the expand button, which sits just below the circle.
+              if (layout !== "path") {
+                const below = edge + button;
+                if (below > NODE_HIT) context.rect(x - button / 2, y + NODE_HIT, button, below - NODE_HIT);
+              }
               context.fill();
             }}
           />
@@ -736,40 +866,24 @@ export function GraphView({
             className="graph-play"
             ref={playRef}
             style={{ visibility: "hidden" }}
-            onPointerEnter={() => {
-              hoverLock.current = true;
-              cancelHoverClear();
-            }}
-            onPointerLeave={(event) => {
-              hoverLock.current = false;
-              const ontoGraph = event.relatedTarget instanceof Node && frameRef.current?.contains(event.relatedTarget);
-              if (!ontoGraph) {
-                const node = hoverNode;
-                if (node && pointerHitsNode(event.clientX, event.clientY, node)) {
-                  cancelHoverClear();
-                  return;
-                }
-                releaseHover();
-                return;
-              }
-              // The leave point can sit just outside a hit circle, or still inside the
-              // node that owns this button, while the pointer is traveling onto another
-              // node. Force-graph reports hover from its own animation frame, and only
-              // when the node under the pointer changes. Retarget after this move lands,
-              // or a clear queued here drops the node the graph just reported and will
-              // not report again.
-              requestAnimationFrame(() => {
-                if (hoverLock.current) return;
-                const landed = nodeUnderPointer(pointer.current.x, pointer.current.y);
-                if (landed) {
-                  holdHover(landed);
-                  return;
-                }
-                releaseHover();
-              });
-            }}
+            onPointerEnter={holdChrome}
+            onPointerLeave={leaveChrome}
           >
-            <EntityPlayButton key={hoverNode.id} type={hoverNode.entityType} id={hoverNode.discogsId} name={hoverNode.name} />
+            <EntityPlayButton key={hoverNode.id} type={hoverNode.entityType} id={hoverNode.discogsId} name={hoverNode.name} titled />
+          </div>
+        )}
+        {hoverNode && ready && !loading && layout !== "path" && (
+          <div className="graph-expand" ref={expandRef} style={{ visibility: "hidden" }} onPointerEnter={holdChrome} onPointerLeave={leaveChrome}>
+            <button
+              type="button"
+              className="play-toggle"
+              aria-disabled={expandSpent(growth, payload, hoverNode.id) || expandingId === hoverNode.id || undefined}
+              aria-label={expandTip(expandSpent(growth, payload, hoverNode.id))}
+              title={expandTip(expandSpent(growth, payload, hoverNode.id))}
+              onClick={() => void expandNode(hoverNode)}
+            >
+              <ExpandIcon />
+            </button>
           </div>
         )}
       </div>
@@ -1247,6 +1361,13 @@ function placedBBox(graph: ForceGraphMethods): { x: [number, number]; y: [number
   return bbox;
 }
 
+function keepsFramedNodes(previous: Set<string>, nodes: { id: string }[]): boolean {
+  if (previous.size === 0) return false;
+  const ids = new Set(nodes.map((node) => node.id));
+  for (const id of previous) if (!ids.has(id)) return false;
+  return true;
+}
+
 function fitNeighborhood(
   graph: ForceGraphMethods | undefined,
   width: number,
@@ -1639,6 +1760,90 @@ function asForce(force: unknown): LiveForce | undefined {
 
 function putForce(graph: ForceGraphMethods, name: string, force: object | null) {
   graph.d3Force(name, force as never);
+}
+
+function forceLabelSpread(): { (alpha: number): void; initialize: (nodes: DrawNode[]) => void } {
+  let nodes: DrawNode[] = [];
+  const force = (alpha: number) => {
+    const labels = nodes.filter((node) => node.entityType === "label" && node.x != null && node.y != null);
+    for (let i = 0; i < labels.length; i++) {
+      for (let j = i + 1; j < labels.length; j++) {
+        const a = labels[i];
+        const b = labels[j];
+        if (!a || !b) continue;
+        let dx = (b.x ?? 0) - (a.x ?? 0);
+        let dy = (b.y ?? 0) - (a.y ?? 0);
+        const dist = Math.hypot(dx, dy) || 0.01;
+        if (dist >= LABEL_REACH) continue;
+        const push = ((LABEL_REACH - dist) / LABEL_REACH) * LABEL_PUSH * alpha;
+        dx /= dist;
+        dy /= dist;
+        if (a.fx == null) {
+          a.vx = (a.vx ?? 0) - dx * push;
+          a.vy = (a.vy ?? 0) - dy * push;
+        }
+        if (b.fx == null) {
+          b.vx = (b.vx ?? 0) + dx * push;
+          b.vy = (b.vy ?? 0) + dy * push;
+        }
+      }
+    }
+  };
+  force.initialize = (next: DrawNode[]) => {
+    nodes = next;
+  };
+  return force;
+}
+
+function appendPayload(base: GraphPayload, extra: GraphPayload): GraphPayload {
+  const nodes = new Map(base.nodes.map((node) => [node.id, node]));
+  for (const node of extra.nodes) if (!nodes.has(node.id)) nodes.set(node.id, node);
+  const links = [...base.links];
+  const seen = new Set(base.links.map(graphLinkKey));
+  for (const link of extra.links) {
+    const id = graphLinkKey(link);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    links.push(link);
+  }
+  return { nodes: [...nodes.values()], links };
+}
+
+function mergePayload(base: GraphPayload | null, extra: GraphPayload): GraphPayload | null {
+  if (!base) return null;
+  if (extra.nodes.length === 0 && extra.links.length === 0) return base;
+  const nodes = new Map(base.nodes.map((node) => [node.id, node]));
+  for (const node of extra.nodes) if (!nodes.has(node.id)) nodes.set(node.id, node);
+  const links = [...base.links];
+  const seen = new Set(base.links.map(graphLinkKey));
+  for (const link of extra.links) {
+    const id = graphLinkKey(link);
+    if (seen.has(id) || !nodes.has(link.source) || !nodes.has(link.target)) continue;
+    seen.add(id);
+    links.push(link);
+  }
+  return { nodes: [...nodes.values()], links };
+}
+
+function graphLinkKey(link: GraphLink): string {
+  return `${link.kind}|${link.source}|${link.target}`;
+}
+
+function expandSpent(growth: Growth, payload: GraphPayload | null, id: string): boolean {
+  return growth.base === payload && growth.exhausted.has(id);
+}
+
+function expandTip(spent: boolean): string {
+  return spent ? "Nothing to expand" : "Show closest neighbors";
+}
+
+function ExpandIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M13.2 4H20V10.8H18.3V6.6L13.6 11.3L12.2 9.9L16.9 5.6H13.2Z" />
+      <path d="M10.8 20H4V13.2H5.7V17.4L10.4 12.7L11.8 14.1L7.1 18.4H10.8Z" />
+    </svg>
+  );
 }
 
 function linkDistance(link: SimLink, layout: GraphLayout, related = false): number {

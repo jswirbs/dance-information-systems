@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../shared/constants.js";
 import type { EntityType, ExploreMode, PathKind, Seed } from "../shared/types.js";
+import { expandAround } from "./expand.js";
 import { graphFor } from "./graph.js";
 import { ensureImage } from "./images.js";
 import { catalogPath, isQueryTimeout, PathRequestError } from "./path.js";
@@ -49,6 +50,18 @@ app.post("/api/graph", async (c) => {
   if (!seeds || !mode) return c.json({ error: "seeds and mode are required" }, 400);
   const nodeCap = clampRange(body?.nodeCap, DEFAULT_NODE_CAP, MIN_NODE_CAP, MAX_NODE_CAP);
   return c.json(await graphFor(seeds, mode, nodeCap));
+});
+
+app.post("/api/expand", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const type = parseType(body?.type);
+  const id = Number(body?.id);
+  const present = parseSeedList(body?.present, 0);
+  if (!type || !Number.isFinite(id) || !present || present.length > 2000) {
+    return c.json({ error: "type, id, and present are required" }, 400);
+  }
+  const limit = clampRange(body?.limit, 8, 1, 12);
+  return c.json(await expandAround({ type, id }, present, limit));
 });
 
 app.get("/api/entities/:type/:id/playback", async (c) => {

@@ -9,6 +9,7 @@ export function PlayToggle({
   retry = true,
   name = "",
   className,
+  titled = false,
   onToggle,
 }: {
   paused: boolean;
@@ -18,6 +19,8 @@ export function PlayToggle({
   retry?: boolean;
   name?: string;
   className?: string;
+  /** Native tooltip, the same kind as the theme and settings buttons. */
+  titled?: boolean;
   onToggle: () => void;
 }) {
   const blocked = error != null && !busy;
@@ -30,6 +33,7 @@ export function PlayToggle({
         type="button"
         className={`play-toggle${blocked ? " is-blocked" : ""}${blocked && !retry ? " is-static" : ""}`}
         aria-label={label ?? undefined}
+        title={titled && !blocked ? label : undefined}
         aria-disabled={blocked && !retry ? true : undefined}
         onClick={(event) => {
           event.stopPropagation();
