@@ -66,6 +66,8 @@ export type GraphLink = {
 export type GraphPayload = {
   nodes: GraphNode[];
   links: GraphLink[];
+  /** Connections seeds whose catalog neighbors are already drawn, so expand starts disabled. */
+  closedSeeds?: string[];
 };
 
 export type PathKind = "shortest" | "random";

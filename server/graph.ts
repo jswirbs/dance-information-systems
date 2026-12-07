@@ -3,7 +3,7 @@ import { keepSeedComponent } from "../shared/connected.js";
 import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../shared/constants.js";
 import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload, Seed } from "../shared/types.js";
 import { neoLabel } from "./cypher.js";
-import { packConnections, splitShares, type BridgedPiece, type CatalogPiece, type SeedCatalog } from "./packGraph.js";
+import { packConnections, seedFullyPacked, splitShares, type BridgedPiece, type CatalogPiece, type SeedCatalog } from "./packGraph.js";
 import { relatedDetailed, resolveSeed, uniqueSeeds } from "./queries.js";
 
 /** Connections draws the one-hop catalog. Related unions one same-type neighborhood per seed. */
@@ -11,16 +11,25 @@ export async function graphFor(seeds: Seed[], mode: ExploreMode, nodeCap = DEFAU
   const cap = Math.min(MAX_NODE_CAP, Math.max(MIN_NODE_CAP, Math.round(nodeCap)));
   seeds = uniqueSeeds(await Promise.all(seeds.map(resolveSeed)));
   if (seeds.length === 0) return { nodes: [], links: [] };
-  const payload = mode === "connections" ? await connectionsGraph(seeds, cap) : await relatedGraph(seeds, cap);
-  return keepSeedComponent(payload.nodes, payload.links);
+  if (mode !== "connections") {
+    const payload = await relatedGraph(seeds, cap);
+    return keepSeedComponent(payload.nodes, payload.links);
+  }
+  const { payload, catalogs } = await connectionsGraph(seeds, cap);
+  const kept = keepSeedComponent(payload.nodes, payload.links);
+  const keptIds = new Set(kept.nodes.map((node) => node.id));
+  const closedSeeds = catalogs
+    .filter((catalog) => seedFullyPacked(catalog, keptIds, cap))
+    .map((catalog) => `${catalog.seed.type}:${catalog.seed.id}`);
+  return { ...kept, closedSeeds };
 }
 
-async function connectionsGraph(seeds: Seed[], cap: number): Promise<GraphPayload> {
+async function connectionsGraph(seeds: Seed[], cap: number): Promise<{ payload: GraphPayload; catalogs: SeedCatalog[] }> {
   const catalogs = await Promise.all(seeds.map((seed) => seedCatalog(seed, cap)));
   const nodes = new Map(packConnections(catalogs, cap).map((node) => [node.id, node]));
   const links: GraphLink[] = [];
   await linkAmong(nodes, links);
-  return { nodes: [...nodes.values()], links };
+  return { payload: { nodes: [...nodes.values()], links }, catalogs };
 }
 
 async function relatedGraph(seeds: Seed[], cap: number): Promise<GraphPayload> {

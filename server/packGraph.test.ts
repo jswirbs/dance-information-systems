@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { keepSeedComponent } from "../shared/connected.js";
 import type { CatalogPiece, SeedCatalog } from "./packGraph.js";
-import { packConnections } from "./packGraph.js";
+import { packConnections, seedFullyPacked } from "./packGraph.js";
 
 function piece(type: CatalogPiece["type"], id: number, name: string, year: number | null = null): CatalogPiece {
   return { type, id, name, year };
@@ -129,6 +129,17 @@ test("a release seed keeps direct artists and labels in catalog order", () => {
     3,
   );
   assert.deepEqual(ids(nodes), ["artist:1", "label:10", "release:9"]);
+});
+
+test("a seed is closed once every expand neighbor is packed and the fetch was not cut off", () => {
+  const full = catalog(piece("artist", 1, "Four Tet"), {
+    bridged: [{ node: piece("label", 10, "Text"), release: piece("release", 100, "Rounds", 2001) }],
+    releases: [piece("release", 100, "Rounds", 2001)],
+  });
+  const packed = new Set(["artist:1", "label:10", "release:100"]);
+  assert.equal(seedFullyPacked(full, packed, 120), true);
+  assert.equal(seedFullyPacked(full, new Set(["artist:1", "release:100"]), 120), false);
+  assert.equal(seedFullyPacked(full, packed, 1), false);
 });
 
 test("nodes with no path to a seed are dropped", () => {

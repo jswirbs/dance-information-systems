@@ -1830,7 +1830,8 @@ function graphLinkKey(link: GraphLink): string {
 }
 
 function expandSpent(growth: Growth, payload: GraphPayload | null, id: string): boolean {
-  return growth.base === payload && growth.exhausted.has(id);
+  if (growth.base === payload && growth.exhausted.has(id)) return true;
+  return payload?.closedSeeds?.includes(id) ?? false;
 }
 
 function expandTip(spent: boolean): string {

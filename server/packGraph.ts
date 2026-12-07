@@ -93,6 +93,17 @@ export function packConnections(catalogs: SeedCatalog[], cap: number): GraphNode
   return [...nodes.values()];
 }
 
+/**
+ * The expand button draws these catalog neighbors. True when every one of them
+ * is already packed and the fetch itself was not cut off by its limit.
+ */
+export function seedFullyPacked(catalog: SeedCatalog, packed: Set<string>, fetchedLimit: number): boolean {
+  const neighbors = [...catalog.bridged.map((item) => item.node), ...catalog.releases, ...catalog.directs];
+  if (neighbors.some((piece) => !packed.has(`${piece.type}:${piece.id}`))) return false;
+  if (catalog.bridged.length >= fetchedLimit || catalog.releases.length >= fetchedLimit) return false;
+  return true;
+}
+
 function nodeId(piece: CatalogPiece): string {
   return `${piece.type}:${piece.id}`;
 }
