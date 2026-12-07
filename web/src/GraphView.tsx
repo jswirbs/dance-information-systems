@@ -70,6 +70,8 @@ const LABEL_PUSH = 14;
 const EXPAND_BATCH = 8;
 const DIM_ALPHA = 0.14;
 const SELECTED_DIM_ALPHA = 0.32;
+// The hover ring matches the selected stroke, drawn at a fraction of its opacity.
+const HOVER_RING_ALPHA = 0.45;
 const LABEL_FONT = 11;
 const LAYOUT_KEY = "graph-explore-layout";
 const FADE_TAU = 110;
@@ -433,9 +435,10 @@ export function GraphView({
   const paintNode = useCallback(
     (node: DrawNode, context: CanvasRenderingContext2D, scale: number) => {
       const alpha = nodeAlpha.current.get(node.id) ?? 1;
-      drawNode(node, context, scale, node.id === selectedId, alpha, nowPlaying.current.nodes.has(node.id), aura.current, paletteRef.current);
+      const hovered = activeLayout !== "path" && hoverRef.current === node.id;
+      drawNode(node, context, scale, node.id === selectedId, hovered, alpha, nowPlaying.current.nodes.has(node.id), aura.current, paletteRef.current);
     },
-    [selectedId],
+    [activeLayout, selectedId],
   );
 
   const paintLabels = useCallback(
@@ -2109,7 +2112,17 @@ function nodeColor(palette: ThemePalette, type: string): string {
   return palette.nodes.fallback;
 }
 
-function drawNode(node: DrawNode, context: CanvasRenderingContext2D, scale: number, selected: boolean, alpha: number, playing: boolean, aura: Aura, palette: ThemePalette) {
+function drawNode(
+  node: DrawNode,
+  context: CanvasRenderingContext2D,
+  scale: number,
+  selected: boolean,
+  hovered: boolean,
+  alpha: number,
+  playing: boolean,
+  aura: Aura,
+  palette: ThemePalette,
+) {
   const x = node.x ?? 0;
   const y = node.y ?? 0;
   const radius = node.seed ? 8 : 5;
@@ -2121,11 +2134,12 @@ function drawNode(node: DrawNode, context: CanvasRenderingContext2D, scale: numb
   context.arc(x, y, radius, 0, Math.PI * 2);
   context.fillStyle = color;
   context.fill();
-  if (selected) {
+  if (selected || hovered) {
     context.beginPath();
     context.arc(x, y, radius, 0, Math.PI * 2);
     context.lineWidth = 2 / scale;
-    context.strokeStyle = palette.fg;
+    // A selected node keeps the solid ring. Hover is the same ring, faded, so it reads apart from its neighbors.
+    context.strokeStyle = selected ? palette.fg : rgba(palette.fg, HOVER_RING_ALPHA);
     context.stroke();
   }
   context.restore();
