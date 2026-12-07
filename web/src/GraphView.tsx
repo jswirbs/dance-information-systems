@@ -3,10 +3,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import ForceGraph2D, { type ForceGraphMethods } from "react-force-graph-2d";
 import { ThinkingOrb } from "thinking-orbs";
 import { api } from "./api";
+import { EMPTY_GROWTH, type GraphGrowth } from "./cache";
 import { orbGravity } from "./cursor";
 import { keepSeedComponent } from "../../shared/connected";
 import { MAX_NODE_CAP, MIN_NODE_CAP } from "../../shared/constants";
 import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload } from "../../shared/types";
+import { usePref } from "./prefs";
 import { EntityPlayButton } from "./EntityPlay";
 import { PATH_SOURCE, usePlayer } from "./player";
 import { Popover } from "./Popover";
@@ -22,7 +24,6 @@ type SimLink = {
 };
 
 type SimGraph = { nodes: DrawNode[]; links: SimLink[] };
-type Growth = { base: GraphPayload | null; extra: GraphPayload; exhausted: Set<string> };
 type PlainGraph = { nodes: GraphNode[]; links: GraphLink[] };
 type ExploreLayout = "proximity" | "rings";
 type GraphLayout = ExploreLayout | "path";
@@ -35,6 +36,14 @@ type NodeMenu = {
   discogsId: number;
   left: number;
   top: number;
+};
+
+type HoldMenu = {
+  pointerId: number;
+  x: number;
+  y: number;
+  node: DrawNode;
+  timer: number;
 };
 
 type Box = { x: number; y: number; w: number; h: number };
@@ -73,7 +82,8 @@ const SELECTED_DIM_ALPHA = 0.32;
 // The hover ring matches the selected stroke, drawn at a fraction of its opacity.
 const HOVER_RING_ALPHA = 0.45;
 const LABEL_FONT = 11;
-const LAYOUT_KEY = "graph-explore-layout";
+const LAYOUT_PREF = "dis-graph-layout";
+const VISIBLE_PREF = "dis-graph-types";
 const FADE_TAU = 110;
 const FADE_SNAP = 0.02;
 const EMPTY_GRAPH: GraphPayload = { nodes: [], links: [] };
@@ -84,6 +94,9 @@ const LABEL_GAP = 4;
 // reach the play button without dropping the node.
 const NODE_HIT = 12;
 const HOVER_CLEAR_MS = 48;
+// A finger held still on a node. Past the slop, the gesture is a drag.
+const HOLD_MENU_MS = 500;
+const HOLD_MENU_SLOP = 10;
 const BREATH_MS = 3900;
 const PULSE_MS = 5200;
 const AURA_FADE_TAU = 240;
@@ -108,6 +121,9 @@ export function GraphView({
   exploreMode,
   loading = false,
   emptyItalic = false,
+  growth = EMPTY_GROWTH,
+  growthKey = "",
+  onGrowth,
 }: {
   payload: GraphPayload | null;
   selectedId: string | null;
@@ -127,6 +143,10 @@ export function GraphView({
   exploreMode?: ExploreMode;
   loading?: boolean;
   emptyItalic?: boolean;
+  /** Extra nodes for this graph. Held outside the view so a mode switch can bring them back. */
+  growth?: GraphGrowth;
+  growthKey?: string;
+  onGrowth?: (key: string, growth: GraphGrowth) => void;
 }) {
   const { theme } = useTheme();
   const paletteRef = useRef<ThemePalette>(readLivePalette());
@@ -147,8 +167,8 @@ export function GraphView({
   const [open, setOpen] = useState(false);
   const [menu, setMenu] = useState<NodeMenu | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const [visible, setVisible] = useState<Record<EntityType, boolean>>({ artist: true, label: true, release: true });
-  const [exploreLayout, setExploreLayout] = useState<ExploreLayout>(readExploreLayout);
+  const [visible, setVisible] = usePref(VISIBLE_PREF, DEFAULT_VISIBLE, parseVisible, serializeVisible);
+  const [exploreLayout, setExploreLayout] = usePref<ExploreLayout>(LAYOUT_PREF, "proximity", parseLayout, (value) => value);
   const [fading, setFading] = useState(false);
   const [auraMoving, setAuraMoving] = useState(false);
   const auraMovingRef = useRef(false);
@@ -163,8 +183,11 @@ export function GraphView({
     drift: 0,
     travel: 0,
     edge: 0,
+    glow: 0,
     running: false,
     active: false,
+    edgeOn: false,
+    glowOn: false,
     breathOrigin: 0,
     driftOrigin: 0,
     travelOrigin: 0,
@@ -199,10 +222,13 @@ export function GraphView({
   const hoverClear = useRef<number | null>(null);
   const playRef = useRef<HTMLDivElement>(null);
   const expandRef = useRef<HTMLDivElement>(null);
+  const openMenuRef = useRef<(node: DrawNode, clientX: number, clientY: number) => void>(() => {});
+  const nodeAtPointer = useRef<(clientX: number, clientY: number) => DrawNode | null>(() => null);
+  // Set while a long-press menu is opening, so the lift does not also select the node.
+  const suppressNodeClick = useRef(false);
+  const holdMenu = useRef<HoldMenu | null>(null);
+  const holdOpen = useRef<number | null>(null);
   const [hoverNode, setHoverNode] = useState<DrawNode | null>(null);
-  // Extra nodes from the hover expand button. Tied to the payload they were added to,
-  // so a new seed graph starts clean without a frame of the previous expansion.
-  const [growth, setGrowth] = useState<Growth>({ base: null, extra: EMPTY_GRAPH, exhausted: new Set() });
   const expandingRef = useRef<string | null>(null);
   const [expandingId, setExpandingId] = useState<string | null>(null);
   const nodeAlpha = useRef(new Map<string, number>());
@@ -212,10 +238,12 @@ export function GraphView({
   const activeLayout: GraphLayout = layout === "path" ? "path" : exploreLayout;
   const layoutRef = useRef(activeLayout);
   layoutRef.current = activeLayout;
-  const nodeActive = activeLayout !== "path" && session != null;
-  const linkActive = activeLayout === "path" && session?.source === PATH_SOURCE && session.releaseId != null;
-  const auraRunning = (nodeActive || linkActive) && session != null && !session.paused;
-  const trackKey = session ? `${session.source}:${session.index}:${session.releaseId ?? ""}` : "";
+  // The path playlist travels along an edge. Play on an entity, including a node in the path, uses the node glow.
+  const pathPlaylist = activeLayout === "path" && session?.source === PATH_SOURCE;
+  const linkActive = pathPlaylist && session?.releaseId != null;
+  const nodeActive = session != null && !pathPlaylist;
+  const auraRunning = session != null && !session.paused && (nodeActive || linkActive);
+  const trackKey = session ? session.trackKey : "";
   if (trackKey !== motionKey.current) {
     const previous = motionKey.current;
     motionKey.current = trackKey;
@@ -224,24 +252,25 @@ export function GraphView({
       aura.current.travelOrigin = performance.now();
     }
   }
-  setAuraIntent(aura.current, nodeActive || linkActive, auraRunning, performance.now());
+  setAuraIntent(aura.current, nodeActive || linkActive, auraRunning, linkActive && auraRunning, nodeActive, performance.now());
   const auraLive =
     auraRunning ||
     aura.current.breath > 0.015 ||
     aura.current.drift > 0.015 ||
     aura.current.travel > 0.015 ||
     aura.current.edge > 0.015 ||
-    Math.abs(aura.current.presence - (nodeActive || linkActive ? 1 : 0)) > 0.015;
+    Math.abs(aura.current.presence - (nodeActive || linkActive ? 1 : 0)) > 0.015 ||
+    Math.abs(aura.current.glow - (nodeActive ? 1 : 0)) > 0.015;
   if (linkActive && session?.releaseId != null) {
     nowPlaying.current.link = {
       release: `release:${session.releaseId}`,
       artists: new Set(session.artists.flatMap((artist) => (artist.id == null ? [] : [`artist:${artist.id}`]))),
     };
-  } else if (activeLayout !== "path" || (aura.current.edge < 0.015 && aura.current.presence < 0.015)) {
+  } else if (activeLayout !== "path" || aura.current.edge < 0.015) {
     nowPlaying.current.link = null;
   }
 
-  const extra = layout !== "path" && growth.base === payload ? growth.extra : EMPTY_GRAPH;
+  const extra = layout !== "path" ? growth.extra : EMPTY_GRAPH;
   const shown = useMemo(() => mergePayload(payload, extra), [payload, extra]);
   const projected = useMemo(() => {
     const graph = projectGraph(shown, visible);
@@ -276,7 +305,7 @@ export function GraphView({
   }, [projected, activeLayout, relatedType, exploreMode]);
   listedHover.current = highlightId != null && data.nodes.some((node) => node.id === highlightId) ? highlightId : null;
   if (nodeActive && session) nowPlaying.current.nodes = playingNodeIds(session, data.links);
-  else if (activeLayout === "path" || aura.current.presence < 0.015) nowPlaying.current.nodes = EMPTY_IDS;
+  else if (aura.current.glow < 0.015) nowPlaying.current.nodes = EMPTY_IDS;
 
   const ready = size.width > 0 && size.height > 0;
 
@@ -595,21 +624,20 @@ export function GraphView({
   }
 
   async function expandNode(node: DrawNode) {
-    if (!payload || !shown || expandingRef.current) return;
+    if (!payload || !shown || expandingRef.current || !onGrowth) return;
     if (expandSpent(growth, payload, node.id)) return;
+    const key = growthKey;
+    const prior = growth;
     expandingRef.current = node.id;
     setExpandingId(node.id);
     try {
       const present = shown.nodes.map((item) => ({ type: item.entityType, id: item.discogsId }));
       const added = await api.expand(node.entityType, node.discogsId, present, EXPAND_BATCH);
-      setGrowth((current) => {
-        const prior = current.base === payload ? current : { base: payload, extra: EMPTY_GRAPH, exhausted: new Set<string>() };
-        const exhausted = new Set(prior.exhausted);
-        // A short page is the end of that node's ordered neighbors.
-        if (added.nodes.length < EXPAND_BATCH) exhausted.add(node.id);
-        // Keep links that touch the graph already on screen. Those ends are not in the extra set yet.
-        return { base: payload, extra: appendPayload(prior.extra, added), exhausted };
-      });
+      const exhausted = new Set(prior.exhausted);
+      // A short page is the end of that node's ordered neighbors.
+      if (added.nodes.length < EXPAND_BATCH) exhausted.add(node.id);
+      // Keep links that touch the graph already on screen. Those ends are not in the extra set yet.
+      onGrowth(key, { extra: appendPayload(prior.extra, added), exhausted });
     } catch {
       // A failed lookup leaves the button ready for another try.
     } finally {
@@ -713,13 +741,172 @@ export function GraphView({
     };
   }, []);
 
+  function openNodeMenu(node: DrawNode, clientX: number, clientY: number) {
+    setOpen(false);
+    setMenu({
+      name: node.name,
+      seed: node.seed,
+      entityType: node.entityType,
+      discogsId: node.discogsId,
+      ...menuPosition(
+        clientX,
+        clientY,
+        menuHeight(onToggleSeed != null, onReplaceSeed != null && !node.seed, onExploreNode != null, onStartPath != null),
+      ),
+    });
+  }
+  openMenuRef.current = openNodeMenu;
+  nodeAtPointer.current = nodeUnderPointer;
+
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    // The play and expand buttons sit on top of the canvas. A wheel there never reaches
+    // d3-zoom, so a pinch zooms the page and a two-finger slide scrolls it. React's onWheel
+    // listener is passive and cannot cancel that.
+    const onWheel = (event: WheelEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element) || !target.closest(".graph-play, .graph-expand")) return;
+      const canvas = frame.querySelector("canvas");
+      if (!canvas) return;
+      event.preventDefault();
+      canvas.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: event.clientX,
+          clientY: event.clientY,
+          deltaX: event.deltaX,
+          deltaY: event.deltaY,
+          deltaZ: event.deltaZ,
+          deltaMode: event.deltaMode,
+          ctrlKey: event.ctrlKey,
+          metaKey: event.metaKey,
+          shiftKey: event.shiftKey,
+          altKey: event.altKey,
+        }),
+      );
+    };
+    frame.addEventListener("wheel", onWheel, { passive: false });
+    return () => frame.removeEventListener("wheel", onWheel);
+  }, []);
+
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+
+    const cancelHold = () => {
+      const hold = holdMenu.current;
+      if (!hold) return;
+      window.clearTimeout(hold.timer);
+      holdMenu.current = null;
+    };
+
+    // The lift after a finished hold is a click. Swallow it, or it selects the node
+    // and the synthetic mousedown closes the menu that just opened.
+    const swallowLift = () => {
+      const swallow = (event: Event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      };
+      window.addEventListener("mousedown", swallow, true);
+      window.addEventListener("mouseup", swallow, true);
+      window.addEventListener("click", swallow, true);
+      window.setTimeout(() => {
+        window.removeEventListener("mousedown", swallow, true);
+        window.removeEventListener("mouseup", swallow, true);
+        window.removeEventListener("click", swallow, true);
+      }, 50);
+    };
+
+    // Force-graph selects the node from a requestAnimationFrame queued on pointerup.
+    // Clear the guard on the frame after that, including when no click is queued.
+    const releaseSuppress = () => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          suppressNodeClick.current = false;
+        });
+      });
+    };
+
+    const onDown = (event: PointerEvent) => {
+      if (event.pointerType !== "touch") return;
+      if (holdMenu.current && event.pointerId !== holdMenu.current.pointerId) {
+        cancelHold();
+        return;
+      }
+      if (!event.isPrimary) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const canvas = frame.querySelector("canvas");
+      if (!canvas || !canvas.contains(target)) return;
+      const node = nodeAtPointer.current(event.clientX, event.clientY);
+      if (!node) return;
+      cancelHold();
+      const pointerId = event.pointerId;
+      const x = event.clientX;
+      const y = event.clientY;
+      const timer = window.setTimeout(() => {
+        const hold = holdMenu.current;
+        if (!hold || hold.pointerId !== pointerId) return;
+        holdMenu.current = null;
+        holdOpen.current = pointerId;
+        suppressNodeClick.current = true;
+        openMenuRef.current(hold.node, x, y);
+      }, HOLD_MENU_MS);
+      holdMenu.current = { pointerId, x, y, node, timer };
+    };
+
+    const onMove = (event: PointerEvent) => {
+      const hold = holdMenu.current;
+      if (!hold || event.pointerId !== hold.pointerId) return;
+      if (Math.hypot(event.clientX - hold.x, event.clientY - hold.y) <= HOLD_MENU_SLOP) return;
+      cancelHold();
+    };
+
+    const onUp = (event: PointerEvent) => {
+      const hold = holdMenu.current;
+      if (hold && hold.pointerId === event.pointerId) cancelHold();
+      if (holdOpen.current !== event.pointerId) return;
+      releaseSuppress();
+      if (event.type === "pointercancel") holdOpen.current = null;
+    };
+
+    const endHoldTouch = (event: TouchEvent) => {
+      const id = holdOpen.current;
+      if (id == null) return;
+      const matches = Array.from(event.changedTouches).some((touch) => touch.identifier === id);
+      // One finger lifting is the hold, even if a browser's pointer id and touch id differ.
+      const lastFinger = event.touches.length === 0 && event.changedTouches.length > 0;
+      if (!matches && !lastFinger) return;
+      holdOpen.current = null;
+      if (event.type === "touchend") {
+        event.preventDefault();
+        swallowLift();
+      }
+      releaseSuppress();
+    };
+
+    frame.addEventListener("pointerdown", onDown);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("touchend", endHoldTouch, { passive: false });
+    window.addEventListener("touchcancel", endHoldTouch);
+    return () => {
+      cancelHold();
+      frame.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("touchend", endHoldTouch);
+      window.removeEventListener("touchcancel", endHoldTouch);
+    };
+  }, []);
+
   function chooseExploreLayout(next: ExploreLayout) {
     setExploreLayout(next);
-    try {
-      sessionStorage.setItem(LAYOUT_KEY, next);
-    } catch {
-      // Preference is optional.
-    }
   }
 
   return (
@@ -814,23 +1001,12 @@ export function GraphView({
               if (play && linkCarries(link as SimLink, play)) paintEdgePulse(link as SimLink, context, scale, aura.current, paletteRef.current);
             }}
             onNodeClick={(node) => {
+              if (suppressNodeClick.current) return;
               const drawn = node as DrawNode;
               onSelect(drawn.entityType, drawn.discogsId);
             }}
             onNodeRightClick={(node, event) => {
-              const drawn = node as DrawNode;
-              setOpen(false);
-              setMenu({
-                name: drawn.name,
-                seed: drawn.seed,
-                entityType: drawn.entityType,
-                discogsId: drawn.discogsId,
-                ...menuPosition(
-                  event.clientX,
-                  event.clientY,
-                  menuHeight(onToggleSeed != null, onReplaceSeed != null && !drawn.seed, onExploreNode != null, onStartPath != null),
-                ),
-              });
+              openNodeMenu(node as DrawNode, event.clientX, event.clientY);
             }}
             onNodeHover={(node) => {
               if (!pointerInside.current) return;
@@ -975,16 +1151,30 @@ export function GraphView({
   );
 }
 
-function readExploreLayout(): ExploreLayout {
+const DEFAULT_VISIBLE: Record<EntityType, boolean> = { artist: true, label: true, release: true };
+
+function parseLayout(raw: string): ExploreLayout | null {
+  if (raw === "rings" || raw === "proximity") return raw;
+  if (raw === "force") return "proximity";
+  return null;
+}
+
+function parseVisible(raw: string): Record<EntityType, boolean> | null {
   try {
-    const value = sessionStorage.getItem(LAYOUT_KEY);
-    if (value === "rings" || value === "proximity" || value === "force") {
-      return value === "force" ? "proximity" : value;
-    }
+    const value = JSON.parse(raw) as Partial<Record<EntityType, boolean>>;
+    if (!value || typeof value !== "object") return null;
+    return {
+      artist: value.artist !== false,
+      label: value.label !== false,
+      release: value.release !== false,
+    };
   } catch {
-    // Preference is optional.
+    return null;
   }
-  return "proximity";
+}
+
+function serializeVisible(value: Record<EntityType, boolean>): string {
+  return JSON.stringify(value);
 }
 
 function projectGraph(payload: GraphPayload | null, visible: Record<EntityType, boolean>): PlainGraph {
@@ -1832,8 +2022,8 @@ function graphLinkKey(link: GraphLink): string {
   return `${link.kind}|${link.source}|${link.target}`;
 }
 
-function expandSpent(growth: Growth, payload: GraphPayload | null, id: string): boolean {
-  if (growth.base === payload && growth.exhausted.has(id)) return true;
+function expandSpent(growth: GraphGrowth, payload: GraphPayload | null, id: string): boolean {
+  if (growth.exhausted.has(id)) return true;
   return payload?.closedSeeds?.includes(id) ?? false;
 }
 
@@ -1944,10 +2134,12 @@ function GearIcon() {
 const EMPTY_IDS = new Set<string>();
 
 function playingNodeIds(
-  session: { releaseId: number | null; artists: { id: number | null }[] },
+  session: { releaseId: number | null; artists: { id: number | null }[]; anchor?: string | null },
   links: SimLink[],
 ): Set<string> {
   const ids = new Set<string>();
+  // The entity whose play button started the queue, so a label or artist still glows when its release is not drawn.
+  if (session.anchor) ids.add(session.anchor);
   // Track artists, not every artist on the release, so a compilation only lights the current track.
   for (const artist of session.artists) if (artist.id != null) ids.add(`artist:${artist.id}`);
   if (session.releaseId == null) return ids;
@@ -1977,8 +2169,11 @@ type Aura = {
   drift: number;
   travel: number;
   edge: number;
+  glow: number;
   running: boolean;
   active: boolean;
+  edgeOn: boolean;
+  glowOn: boolean;
   breathOrigin: number;
   driftOrigin: number;
   travelOrigin: number;
@@ -1991,7 +2186,7 @@ function alignPhase(value: number, now: number, period: number): number {
   return now - ((theta + Math.PI / 2) / (Math.PI * 2)) * period;
 }
 
-function setAuraIntent(aura: Aura, active: boolean, running: boolean, now: number) {
+function setAuraIntent(aura: Aura, active: boolean, running: boolean, edgeOn: boolean, glowOn: boolean, now: number) {
   if (running && !aura.running) {
     aura.breathOrigin = alignPhase(aura.breath, now, BREATH_MS);
     aura.driftOrigin = alignPhase(aura.drift, now, BREATH_MS * 1.7);
@@ -1999,6 +2194,8 @@ function setAuraIntent(aura: Aura, active: boolean, running: boolean, now: numbe
   }
   aura.active = active;
   aura.running = running;
+  aura.edgeOn = edgeOn;
+  aura.glowOn = glowOn;
 }
 
 function easeAura(current: number, target: number, dt: number, tau: number): number {
@@ -2010,22 +2207,23 @@ function stepAura(aura: Aura, now: number) {
   const dt = aura.last === 0 ? 16 : Math.min(48, Math.max(0, now - aura.last));
   aura.last = now;
   aura.presence = easeAura(aura.presence, aura.active ? 1 : 0, dt, AURA_FADE_TAU);
+  aura.edge = easeAura(aura.edge, aura.edgeOn ? 1 : 0, dt, AURA_FADE_TAU);
+  aura.glow = easeAura(aura.glow, aura.glowOn ? 1 : 0, dt, AURA_FADE_TAU);
   if (aura.running) {
     aura.breath = 0.5 + 0.5 * Math.sin(((now - aura.breathOrigin) / BREATH_MS) * Math.PI * 2 - Math.PI / 2);
     aura.drift = 0.5 + 0.5 * Math.sin(((now - aura.driftOrigin) / (BREATH_MS * 1.7)) * Math.PI * 2 - Math.PI / 2);
     aura.travel = ((now - aura.travelOrigin) % PULSE_MS) / PULSE_MS;
-    aura.edge = easeAura(aura.edge, 1, dt, AURA_FADE_TAU);
     return;
   }
   aura.breath = easeAura(aura.breath, 0, dt, AURA_SETTLE_TAU);
   aura.drift = easeAura(aura.drift, 0, dt, AURA_SETTLE_TAU);
-  aura.edge = easeAura(aura.edge, 0, dt, AURA_FADE_TAU);
   if (aura.edge < 0.08) aura.travel = easeAura(aura.travel, 0, dt, AURA_SETTLE_TAU);
 }
 
 function auraBusy(aura: Aura): boolean {
   if (aura.running) return true;
   if (Math.abs(aura.presence - (aura.active ? 1 : 0)) > 0.015) return true;
+  if (Math.abs(aura.glow - (aura.glowOn ? 1 : 0)) > 0.015) return true;
   return aura.breath > 0.015 || aura.drift > 0.015 || aura.travel > 0.015 || aura.edge > 0.015;
 }
 
@@ -2055,7 +2253,7 @@ function paintEdgePulse(link: SimLink, context: CanvasRenderingContext2D, scale:
 }
 
 function paintNodeAura(context: CanvasRenderingContext2D, x: number, y: number, radius: number, color: string, alpha: number, aura: Aura) {
-  const veil = aura.presence;
+  const veil = aura.glow;
   if (veil < 0.012) return;
   const breath = aura.breath;
   const drift = aura.drift;

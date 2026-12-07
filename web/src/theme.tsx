@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { parseThemeName, usePref } from "./prefs";
 
 export type ThemeName = "light" | "dark";
 
@@ -20,7 +21,6 @@ type ThemeContextValue = {
   toggle: () => void;
 };
 
-const THEME_KEY = "dis-theme";
 // Keep this aligned with the token transition in theme.css.
 export const THEME_MOTION_MS = 420;
 
@@ -52,7 +52,7 @@ const PALETTES: Record<ThemeName, ThemePalette> = {
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setTheme] = useState<ThemeName>(readInitialTheme);
+  const [theme, setTheme] = usePref<ThemeName>("dis-theme", "light", parseThemeName, (value) => value);
   const themeRef = useRef(theme);
   themeRef.current = theme;
   // The attribute swaps the page tokens. `palette` is the destination; the graph
@@ -61,9 +61,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const palette = PALETTES[theme];
 
   const toggle = useCallback(() => {
-    const next: ThemeName = themeRef.current === "light" ? "dark" : "light";
-    swapTheme(next, setTheme);
-  }, []);
+    setTheme(themeRef.current === "light" ? "dark" : "light");
+  }, [setTheme]);
 
   const value = useMemo(() => ({ theme, palette, toggle }), [theme, palette, toggle]);
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
@@ -232,23 +231,3 @@ function hexChannels(hex: string): readonly [number, number, number] {
   return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
 }
 
-function readInitialTheme(): ThemeName {
-  const attr = document.documentElement.dataset.theme;
-  if (attr === "dark" || attr === "light") return attr;
-  try {
-    const stored = localStorage.getItem(THEME_KEY);
-    if (stored === "dark" || stored === "light") return stored;
-  } catch {
-    // Preference is optional.
-  }
-  return "light";
-}
-
-function swapTheme(next: ThemeName, setTheme: (theme: ThemeName) => void) {
-  try {
-    localStorage.setItem(THEME_KEY, next);
-  } catch {
-    // Preference is optional.
-  }
-  setTheme(next);
-}

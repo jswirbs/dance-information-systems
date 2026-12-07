@@ -66,7 +66,7 @@ export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now
     }
   }
 
-  const empty = emptyPath();
+  const empty = emptyPath(seed);
   const shortestSegments: CatalogWalk[] = [];
   for (let i = 0; i < stops.length - 1; i += 1) {
     const pair = await shortestPair(stops[i]!, stops[i + 1]!);
@@ -75,11 +75,11 @@ export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now
   }
   const shortestJoined = joinWalks(shortestSegments);
   if (!shortestJoined) return empty;
-  if (kind !== "random") return toPayload(shortestJoined, shortestJoined.links.length, stops);
+  if (kind !== "random") return toPayload(shortestJoined, shortestJoined.links.length, stops, seed);
 
   const attempts = avoid ? RANDOM_ATTEMPTS : 1;
-  let different: { walk: CatalogWalk; fellBack: boolean } | null = null;
-  let repeated: { walk: CatalogWalk; fellBack: boolean } | null = null;
+  let different: { walk: CatalogWalk; fellBack: boolean; appliedSeed: number } | null = null;
+  let repeated: { walk: CatalogWalk; fellBack: boolean; appliedSeed: number } | null = null;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     const trySeed = (seed + attempt * 0x9e3779b1) >>> 0;
     const chosen: CatalogWalk[] = [];
@@ -92,26 +92,28 @@ export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now
     const chosenJoined = joinWalks(chosen);
     if (!chosenJoined) continue;
     const signature = chosenJoined.nodes.map((node) => keyOf(node)).join(">");
+    const attemptWalk = { walk: chosenJoined, fellBack, appliedSeed: trySeed };
     if (avoid != null && signature === avoid) {
-      repeated = { walk: chosenJoined, fellBack };
+      repeated = attemptWalk;
       continue;
     }
-    different = { walk: chosenJoined, fellBack };
+    different = attemptWalk;
     if (!fellBack) break;
   }
   const chosenWalk = different ?? repeated;
-  if (!chosenWalk) return toPayload(shortestJoined, shortestJoined.links.length, stops, "shortest");
+  if (!chosenWalk) return toPayload(shortestJoined, shortestJoined.links.length, stops, seed, "shortest");
   return toPayload(
     chosenWalk.walk,
     shortestJoined.links.length,
     stops,
+    chosenWalk.appliedSeed,
     chosenWalk.fellBack ? "shortest" : undefined,
     different == null,
   );
 }
 
-function emptyPath(): PathPayload {
-  return { hops: null, shortestHops: null, limit: PATH_MAX_HOPS, nodes: [], links: [], rows: [], tracks: [] };
+function emptyPath(appliedSeed: number): PathPayload {
+  return { hops: null, shortestHops: null, limit: PATH_MAX_HOPS, nodes: [], links: [], rows: [], tracks: [], appliedSeed };
 }
 
 async function shortestPair(from: Seed, to: Seed): Promise<CatalogWalk | null> {
@@ -679,6 +681,7 @@ async function toPayload(
   walk: CatalogWalk,
   shortestHops: number,
   stops: Seed[],
+  appliedSeed: number,
   fallback?: "shortest",
   unchanged = false,
 ): Promise<PathPayload> {
@@ -723,6 +726,7 @@ async function toPayload(
     links,
     rows,
     tracks: await tracksForWalk(walk.nodes, walk.links),
+    appliedSeed,
     ...(fallback ? { fallback } : {}),
     ...(unchanged ? { unchanged: true } : {}),
   };

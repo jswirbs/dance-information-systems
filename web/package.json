@@ -7,6 +7,7 @@
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
+    "@tanstack/react-router": "^1.171.0",
     "d3-force": "^3.0.1",
     "img-fx": "^0.5.1",
     "react": "^19.2.0",

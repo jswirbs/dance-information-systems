@@ -1,16 +1,22 @@
 import { useEffect, useRef, useState } from "react";
-import { DEFAULT_NODE_CAP } from "../../shared/constants";
-import type { AboutMention, EntityDetail, EntityType, ExploreMode, GraphPayload, PathKind, PathPayload, RelatedRow, SearchHit, Seed } from "../../shared/types";
+import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../../shared/constants";
+import type { AboutMention, EntityDetail, EntityType, GraphPayload, PathPayload, RelatedRow, SearchHit, Seed } from "../../shared/types";
 import { ApiError, api } from "./api";
+import { EMPTY_GROWTH, cachedDetail, exploreCache, pathCache, storeDetail, type GraphGrowth } from "./cache";
 import { ExplorePanel } from "./ExplorePanel";
 import { GraphView } from "./GraphView";
+import { hrefFor, refKey, sameNav, type NavState } from "./nav";
 import { PathPanel, pathProblemTitle } from "./PathPanel";
-import { PlayerProvider } from "./player";
+import { usePref } from "./prefs";
 import { SearchSuggest } from "./SearchSuggest";
 import { ThemeToggle } from "./theme";
 import { Detail, MissingDetail, type DetailAction } from "./ui";
+import { useHydrateNav } from "./useNav";
 
-type Mode = "explore" | "path";
+function detailMatches(record: EntityDetail | null, open: { type: EntityType; id: number } | null): record is EntityDetail {
+  if (!record || !open || record.type !== open.type) return false;
+  return record.id === open.id || record.editionId === open.id;
+}
 
 function hitFrom(record: EntityDetail): SearchHit {
   return {
@@ -22,8 +28,57 @@ function hitFrom(record: EntityDetail): SearchHit {
   };
 }
 
+function nodeHit(node: { entityType: EntityType; discogsId: number; name: string }): SearchHit {
+  return {
+    type: node.entityType,
+    id: node.discogsId,
+    name: node.name,
+    thumbUrl: null,
+    disambiguator: null,
+  };
+}
+
+function parseNodeCap(raw: string): number | null {
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < MIN_NODE_CAP || value > MAX_NODE_CAP) return null;
+  return value;
+}
+
+function exploreCacheKey(seeds: SearchHit[], view: string, cap: number): string {
+  return `${view}|${cap}|${seeds.map((seed) => refKey(seed)).join(",")}`;
+}
+
+function pathCacheKey(a: SearchHit, b: SearchHit, kind: string, seed: number): string {
+  return `${refKey(a)}|${refKey(b)}|${kind}|${seed}`;
+}
+
+function appliedSeedOf(payload: PathPayload, requested: number): number {
+  return typeof payload.appliedSeed === "number" && Number.isFinite(payload.appliedSeed) ? payload.appliedSeed : requested;
+}
+
+function pathSignature(payload: PathPayload | null): string {
+  return payload?.nodes.map((node) => node.id).join(">") ?? "";
+}
+
+/** The path response already knows the stop names. Use them when history has only the ids. */
+function withStopNames(nav: NavState, payload: PathPayload): NavState {
+  const a = namedStop(nav.path.a, payload);
+  const b = namedStop(nav.path.b, payload);
+  if (a === nav.path.a && b === nav.path.b) return nav;
+  return { ...nav, path: { ...nav.path, a, b } };
+}
+
+function namedStop(hit: SearchHit | null, payload: PathPayload): SearchHit | null {
+  if (!hit || hit.name) return hit;
+  const node = payload.nodes.find((item) => item.entityType === hit.type && item.discogsId === hit.id && item.name);
+  if (!node) return hit;
+  return { ...hit, name: node.name };
+}
+
 export function App() {
-  const [mode, setMode] = useState<Mode>("explore");
+  const { nav, navigate, navRef, location } = useHydrateNav();
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -31,28 +86,61 @@ export function App() {
   const [searchedQuery, setSearchedQuery] = useState<string | null>(null);
   const [detail, setDetail] = useState<EntityDetail | null>(null);
   const [missing, setMissing] = useState<AboutMention | null>(null);
+  const [detailEpoch, setDetailEpoch] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [listHoverId, setListHoverId] = useState<string | null>(null);
   const detailToken = useRef(0);
+  const missingRef = useRef(false);
 
-  const [seeds, setSeeds] = useState<SearchHit[]>([]);
-  const [exploreMode, setExploreMode] = useState<ExploreMode>("connections");
+  const mode = nav.mode;
+  const seeds = nav.explore.seeds;
+  const exploreMode = nav.explore.view;
   const [rows, setRows] = useState<RelatedRow[]>([]);
   const [graph, setGraph] = useState<GraphPayload | null>(null);
+  const [growth, setGrowth] = useState<GraphGrowth>(EMPTY_GROWTH);
   const [exploreError, setExploreError] = useState<string | null>(null);
   const [exploreLoading, setExploreLoading] = useState(false);
-  const [nodeCap, setNodeCap] = useState(DEFAULT_NODE_CAP);
-  const [graphCap, setGraphCap] = useState(DEFAULT_NODE_CAP);
+  const [nodeCap, setNodeCap] = usePref("dis-node-cap", DEFAULT_NODE_CAP, parseNodeCap, (value) => String(value));
+  const [graphCap, setGraphCap] = useState(nodeCap);
 
-  const [stops, setStops] = useState<Array<SearchHit | null>>([null, null]);
+  const stops: Array<SearchHit | null> = [nav.path.a, nav.path.b];
   const [focused, setFocused] = useState(0);
-  const [pathKind, setPathKind] = useState<PathKind>("shortest");
-  const [pathSeed, setPathSeed] = useState(() => Date.now());
-  const pathAvoid = useRef<string | null>(null);
+  const pathKind = nav.path.kind;
+  const pathSeed = nav.path.seed;
+  const regenEpoch = useRef(0);
   const [pathPayload, setPathPayload] = useState<PathPayload | null>(null);
   const [pathError, setPathError] = useState<string | null>(null);
   const [pathLoading, setPathLoading] = useState(false);
-  const detailRef = useRef<EntityDetail | null>(null);
+
+  const exploreKey = exploreCacheKey(seeds, exploreMode, graphCap);
+  const exploreKeyRef = useRef(exploreKey);
+  exploreKeyRef.current = exploreKey;
+  const pathKey =
+    nav.path.a && nav.path.b ? pathCacheKey(nav.path.a, nav.path.b, pathKind, pathSeed) : "";
+  const open = mode === "explore" ? nav.explore.open : nav.path.open;
+  const openKey = `${mode}:${open ? refKey(open) : ""}`;
+
+  function go(next: NavState, opts?: { replace?: boolean }): boolean {
+    const url = `${location.pathname}${location.searchStr}`;
+    if (sameNav(next, nav) && url === hrefFor(next)) return false;
+    missingRef.current = false;
+    setMissing(null);
+    navigate(next, opts);
+    return true;
+  }
+
+  function openDetail(type: EntityType, id: number) {
+    const target = { type, id };
+    const next =
+      nav.mode === "path"
+        ? { ...nav, path: { ...nav.path, open: target } }
+        : { ...nav, explore: { ...nav.explore, open: target } };
+    if (go(next)) return;
+    if (!missingRef.current) return;
+    missingRef.current = false;
+    setMissing(null);
+    setDetailEpoch((value) => value + 1);
+  }
 
   useEffect(() => {
     const handle = setTimeout(() => setGraphCap(nodeCap), 250);
@@ -91,65 +179,195 @@ export function App() {
   }, [query]);
 
   useEffect(() => {
+    // A history change drops the local "not in catalog" view. Opening that view does not change openKey.
+    missingRef.current = false;
+    setMissing(null);
+    const current = navRef.current;
+    const requested = current.mode === "explore" ? current.explore.open : current.path.open;
+    if (!requested) {
+      setDetail(null);
+      setSelectedId(null);
+      return;
+    }
+    const key = refKey(requested);
+    const token = ++detailToken.current;
+    const cached = cachedDetail(key);
+    if (cached) {
+      setDetail(cached);
+      setSelectedId(`${cached.type}:${cached.id}`);
+      return;
+    }
+    setSelectedId(key);
+    api
+      .entity(requested.type, requested.id)
+      .then(async (record) => {
+        if (token !== detailToken.current) return;
+        let next = record;
+        if (record.imageCount > 0 && !record.imageUrl && !record.thumbUrl) {
+          try {
+            const image = await api.image(requested.type, requested.id);
+            if (token !== detailToken.current) return;
+            if (image.imageUrl) next = { ...record, imageUrl: image.imageUrl, thumbUrl: image.thumbUrl };
+          } catch {
+            // The article is already showing. A missing image can wait for the next open.
+          }
+        }
+        if (token !== detailToken.current) return;
+        storeDetail(key, next);
+        setDetail(next);
+        setSelectedId(`${next.type}:${next.id}`);
+      })
+      .catch((error) => {
+        if (token !== detailToken.current) return;
+        if (error instanceof ApiError && error.status === 404) {
+          setDetail(null);
+          setSelectedId(null);
+          missingRef.current = true;
+          setMissing({ entity: requested.type, id: requested.id, name: `${requested.type} ${requested.id}`, inCatalog: false });
+          return;
+        }
+        const loaded = cachedDetail(key);
+        setSelectedId(loaded ? `${loaded.type}:${loaded.id}` : null);
+      });
+    return () => {
+      detailToken.current += 1;
+    };
+  }, [openKey, detailEpoch, navRef]);
+
+  useEffect(() => {
     if (seeds.length === 0) {
       setRows([]);
       setGraph(null);
+      setGrowth(EMPTY_GROWTH);
       setExploreLoading(false);
       return;
     }
     const body: Seed[] = seeds.map(({ type, id }) => ({ type, id }));
     const listLimit = exploreMode === "connections" ? graphCap : 25;
+    const cached = exploreCache.get(exploreKey);
+    if (cached) {
+      setRows(cached.rows);
+      setGraph(cached.graph);
+      setGrowth(cached.growth);
+      setExploreError(null);
+      setExploreLoading(false);
+      return;
+    }
     let cancelled = false;
     setExploreError(null);
     setExploreLoading(true);
     setRows([]);
     setGraph(null);
+    setGrowth(EMPTY_GROWTH);
     Promise.all([api.related(body, exploreMode, listLimit), api.graph(body, exploreMode, graphCap)])
       .then(([nextRows, nextGraph]) => {
         if (cancelled) return;
+        const entry = { rows: nextRows, graph: nextGraph, growth: { extra: { nodes: [], links: [] }, exhausted: new Set<string>() } };
+        exploreCache.set(exploreKey, entry);
         setRows(nextRows);
         setGraph(nextGraph);
+        setGrowth(entry.growth);
         setExploreLoading(false);
       })
       .catch((reason) => {
         if (cancelled) return;
         setRows([]);
         setGraph(null);
+        setGrowth(EMPTY_GROWTH);
         setExploreError(reason instanceof Error ? reason.message : String(reason));
         setExploreLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [seeds, exploreMode, graphCap]);
+    // The key already covers the seeds, the view, and the debounced cap. Seed array identity changes every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exploreKey]);
+
+  async function regenerate() {
+    const current = navRef.current;
+    const a = current.path.a;
+    const b = current.path.b;
+    if (!a || !b || current.path.kind !== "random") return;
+    const shown = pathSignature(pathPayload);
+    const epoch = ++regenEpoch.current;
+    const seed = Date.now();
+    try {
+      const payload = await api.path(
+        [a, b].map(({ type, id }) => ({ type, id })),
+        "random",
+        seed,
+        shown || undefined,
+      );
+      if (epoch !== regenEpoch.current) return;
+      const latest = navRef.current;
+      if (latest.path.kind !== "random" || refKey(latest.path.a) !== refKey(a) || refKey(latest.path.b) !== refKey(b)) return;
+      const nextSig = pathSignature(payload);
+      // Same walk as the one on screen: a new history entry would only duplicate it.
+      if (payload.unchanged || (shown !== "" && nextSig === shown)) {
+        setPathError(null);
+        return;
+      }
+      const applied = appliedSeedOf(payload, seed);
+      pathCache.set(pathCacheKey(a, b, "random", applied), payload);
+      setPathPayload(payload);
+      setPathError(null);
+      setPathLoading(false);
+      go({ ...latest, path: { ...withStopNames(latest, payload).path, kind: "random", seed: applied } });
+    } catch (reason) {
+      if (epoch !== regenEpoch.current) return;
+      setPathLoading(false);
+      setPathError(reason instanceof ApiError ? reason.code : "failed");
+    }
+  }
+
+  function rememberPath(payload: PathPayload, a: SearchHit, b: SearchHit, kind: string, requested: number) {
+    const current = navRef.current;
+    if (current.mode !== "path") return;
+    if (refKey(current.path.a) !== refKey(a) || refKey(current.path.b) !== refKey(b)) return;
+    if (current.path.kind !== kind || current.path.seed !== requested) return;
+    const applied = appliedSeedOf(payload, requested);
+    let next = withStopNames(current, payload);
+    if (kind === "random" && applied !== requested) next = { ...next, path: { ...next.path, seed: applied } };
+    if (next !== current) navigateRef.current(next, { replace: true });
+  }
 
   useEffect(() => {
-    pathAvoid.current = null;
-  }, [stops, pathKind]);
-
-  useEffect(() => {
-    const ready = stops.filter((stop): stop is SearchHit => stop != null);
-    if (ready.length < 2) {
+    regenEpoch.current += 1;
+    const readyA = navRef.current.path.a;
+    const readyB = navRef.current.path.b;
+    if (!readyA || !readyB || !pathKey) {
       setPathPayload(null);
       setPathLoading(false);
+      return;
+    }
+    const cached = pathCache.get(pathKey);
+    if (cached) {
+      setPathPayload(cached);
+      setPathError(null);
+      setPathLoading(false);
+      rememberPath(cached, readyA, readyB, navRef.current.path.kind, navRef.current.path.seed);
       return;
     }
     let cancelled = false;
     setPathError(null);
     setPathLoading(true);
     setPathPayload(null);
-    const avoid = pathKind === "random" ? pathAvoid.current : null;
+    const kind = navRef.current.path.kind;
+    const seed = navRef.current.path.seed;
     api
       .path(
-        ready.map(({ type, id }) => ({ type, id })),
-        pathKind,
-        pathSeed,
-        avoid ?? undefined,
+        [readyA, readyB].map(({ type, id }) => ({ type, id })),
+        kind,
+        seed,
       )
       .then((payload) => {
         if (cancelled) return;
+        const applied = appliedSeedOf(payload, seed);
+        pathCache.set(pathCacheKey(readyA, readyB, kind, applied), payload);
         setPathPayload(payload);
         setPathLoading(false);
+        rememberPath(payload, readyA, readyB, kind, seed);
       })
       .catch((reason) => {
         if (cancelled) return;
@@ -160,52 +378,55 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [stops, pathKind, pathSeed]);
+  }, [pathKey, navRef]);
+
+  function rememberGrowth(key: string, next: GraphGrowth) {
+    if (key !== exploreKeyRef.current) return;
+    const entry = exploreCache.get(key);
+    if (entry) entry.growth = next;
+    setGrowth(next);
+  }
 
   function startPath(node: { entityType: EntityType; discogsId: number; name: string }) {
     setQuery("");
     setHits([]);
-    setStops([
-      {
-        type: node.entityType,
-        id: node.discogsId,
-        name: node.name,
-        thumbUrl: null,
-        disambiguator: null,
-      },
-      null,
-    ]);
     setFocused(1);
     setPathError(null);
-    setPathPayload(null);
-    setMode("path");
-    void openDetail(node.entityType, node.discogsId);
+    const hit = nodeHit(node);
+    go({
+      ...nav,
+      mode: "path",
+      path: { ...nav.path, a: hit, b: null, open: { type: hit.type, id: hit.id } },
+    });
   }
 
   function exploreNode(node: { entityType: EntityType; discogsId: number; name: string }) {
     setQuery("");
     setHits([]);
-    setSeeds([
-      {
-        type: node.entityType,
-        id: node.discogsId,
-        name: node.name,
-        thumbUrl: null,
-        disambiguator: null,
-      },
-    ]);
-    setMode("explore");
-    void openDetail(node.entityType, node.discogsId);
+    const hit = nodeHit(node);
+    go({
+      ...nav,
+      mode: "explore",
+      explore: { ...nav.explore, seeds: [hit], open: { type: hit.type, id: hit.id } },
+    });
   }
 
-  async function addSeed(hit: SearchHit) {
+  function addSeed(hit: SearchHit) {
     setQuery("");
     setHits([]);
-    setSeeds((current) => (current.some((seed) => seed.type === hit.type && seed.id === hit.id) ? current : [...current, hit]));
-    await openDetail(hit.type, hit.id);
+    const exists = seeds.some((seed) => seed.type === hit.type && seed.id === hit.id);
+    go({
+      ...nav,
+      mode: "explore",
+      explore: {
+        ...nav.explore,
+        seeds: exists ? seeds : [...seeds, hit],
+        open: { type: hit.type, id: hit.id },
+      },
+    });
   }
 
-  async function fillStop(hit: SearchHit, index = focused) {
+  function fillStop(hit: SearchHit, index = focused) {
     setQuery("");
     setHits([]);
     const other = stops.find((stop, slot) => slot !== index && stop?.type === hit.type && stop.id === hit.id);
@@ -214,50 +435,23 @@ export function App() {
       return;
     }
     setPathError(null);
-    setStops((current) => current.map((stop, slot) => (slot === index ? hit : stop)));
+    const nextStops = stops.map((stop, slot) => (slot === index ? hit : stop));
     setFocused(index === 0 && stops[1] == null ? 1 : index);
-    await openDetail(hit.type, hit.id);
-  }
-
-  async function openDetail(type: EntityType, id: number) {
-    const token = ++detailToken.current;
-    setSelectedId(`${type}:${id}`);
-    try {
-      const record = await api.entity(type, id);
-      if (token !== detailToken.current) return;
-      detailRef.current = record;
-      setMissing(null);
-      setDetail(record);
-      setSelectedId(`${record.type}:${record.id}`);
-      if (record.imageCount <= 0 || record.imageUrl || record.thumbUrl) return;
-      try {
-        const image = await api.image(type, id);
-        if (token !== detailToken.current) return;
-        if (image.imageUrl) {
-          const next = { ...record, imageUrl: image.imageUrl, thumbUrl: image.thumbUrl };
-          detailRef.current = next;
-          setDetail(next);
-        }
-      } catch {
-        // The article is already showing. A missing image can wait for the next open.
-      }
-    } catch (error) {
-      if (token !== detailToken.current) return;
-      if (error instanceof ApiError && error.status === 404) {
-        detailRef.current = null;
-        setDetail(null);
-        setSelectedId(null);
-        setMissing({ entity: type, id, name: `${type} ${id}`, inCatalog: false });
-        return;
-      }
-      const loaded = detailRef.current;
-      setSelectedId(loaded ? `${loaded.type}:${loaded.id}` : null);
-    }
+    go({
+      ...nav,
+      mode: "path",
+      path: {
+        ...nav.path,
+        a: nextStops[0] ?? null,
+        b: nextStops[1] ?? null,
+        open: { type: hit.type, id: hit.id },
+      },
+    });
   }
 
   function showMissing(mention: AboutMention) {
     detailToken.current += 1;
-    detailRef.current = null;
+    missingRef.current = true;
     setDetail(null);
     setSelectedId(null);
     setMissing(mention);
@@ -265,48 +459,67 @@ export function App() {
 
   function openMention(mention: AboutMention) {
     if (mention.inCatalog && mention.id != null && mention.entity !== "master") {
-      void openDetail(mention.entity, mention.id);
+      openDetail(mention.entity, mention.id);
       return;
     }
     showMissing(mention);
   }
 
-  const detailIsSeed =
-    detail != null && seeds.some((seed) => seed.type === detail.type && seed.id === detail.id);
+  function replaceSeed(hit: SearchHit) {
+    setQuery("");
+    setHits([]);
+    const same = seeds.length === 1 && seeds[0]?.type === hit.type && seeds[0]?.id === hit.id;
+    go({
+      ...nav,
+      mode: "explore",
+      explore: {
+        ...nav.explore,
+        seeds: same ? seeds : [hit],
+        open: { type: hit.type, id: hit.id },
+      },
+    });
+  }
+
+  function removeSeed(hit: SearchHit) {
+    go({
+      ...nav,
+      explore: {
+        ...nav.explore,
+        seeds: seeds.filter((seed) => !(seed.type === hit.type && seed.id === hit.id)),
+      },
+    });
+  }
+
+  const cachedOpen = open ? cachedDetail(refKey(open)) : undefined;
+  // The detail state can still belong to the mode we just left. Prefer the cache for this open ref, and don't show either over the missing view.
+  const visibleDetail = missing
+    ? null
+    : detailMatches(detail, open)
+      ? detail
+      : cachedOpen ?? null;
+
+  const detailIsSeed = visibleDetail != null && seeds.some((seed) => seed.type === visibleDetail.type && seed.id === visibleDetail.id);
 
   const detailActions: DetailAction[] | undefined =
-    mode !== "explore" || detail == null
+    mode !== "explore" || visibleDetail == null
       ? undefined
       : detailIsSeed
         ? [
             {
               label: "Remove seed",
-              onClick: () => {
-                setSeeds((current) => current.filter((seed) => !(seed.type === detail.type && seed.id === detail.id)));
-              },
+              onClick: () => removeSeed(hitFrom(visibleDetail)),
             },
           ]
         : [
             {
               label: "Add seed",
-              onClick: () => {
-                void addSeed(hitFrom(detail));
-              },
+              onClick: () => addSeed(hitFrom(visibleDetail)),
             },
             {
               label: seeds.length > 1 ? "Replace seeds" : "Replace seed",
-              onClick: () => replaceSeed(hitFrom(detail)),
+              onClick: () => replaceSeed(hitFrom(visibleDetail)),
             },
           ];
-
-  function replaceSeed(hit: SearchHit) {
-    setQuery("");
-    setHits([]);
-    setSeeds((current) =>
-      current.length === 1 && current[0].type === hit.type && current[0].id === hit.id ? current : [hit],
-    );
-    void openDetail(hit.type, hit.id);
-  }
 
   const pathGraph: GraphPayload | null = pathPayload ? { nodes: pathPayload.nodes, links: pathPayload.links } : null;
   const pathProblem = pathProblemTitle(pathError);
@@ -323,16 +536,15 @@ export function App() {
           : "Pick two entities to find a path from A to B.");
 
   return (
-    <PlayerProvider onOpen={(type, id) => void openDetail(type, id)}>
-      <div className="page">
+    <div className="page">
       <header>
         <h1>DANCE INFORMATION SYSTEMS</h1>
         <div className="toggle mode-toggle">
           <div className="mode-tabs" role="tablist" aria-label="Mode">
-            <button type="button" role="tab" aria-selected={mode === "explore"} onClick={() => setMode("explore")}>
+            <button type="button" role="tab" aria-selected={mode === "explore"} onClick={() => go({ ...nav, mode: "explore" })}>
               Explore
             </button>
-            <button type="button" role="tab" aria-selected={mode === "path"} onClick={() => setMode("path")}>
+            <button type="button" role="tab" aria-selected={mode === "path"} onClick={() => go({ ...nav, mode: "path" })}>
               Pathfinder
             </button>
           </div>
@@ -358,7 +570,7 @@ export function App() {
                       }
                       if (event.key === "Enter" && searchOpen && hits[0]) {
                         event.preventDefault();
-                        void addSeed(hits[0]);
+                        addSeed(hits[0]);
                       }
                     }}
                     placeholder="Search artists, labels, or releases"
@@ -369,7 +581,7 @@ export function App() {
                     spellCheck={false}
                   />
                   {searchOpen && searchedQuery != null && query.trim().length > 0 && (
-                    <SearchSuggest hits={hits} onPick={(hit) => void addSeed(hit)} />
+                    <SearchSuggest hits={hits} onPick={(hit) => addSeed(hit)} />
                   )}
                 </span>
               </label>
@@ -383,9 +595,9 @@ export function App() {
               rows={rows}
               error={exploreError}
               loading={exploreLoading}
-              onRemoveSeed={(seed) => setSeeds((current) => current.filter((item) => item !== seed))}
-              onMode={setExploreMode}
-              onOpen={(type, id) => void openDetail(type, id)}
+              onRemoveSeed={removeSeed}
+              onMode={(view) => go({ ...nav, explore: { ...nav.explore, view } }, { replace: true })}
+              onOpen={openDetail}
               onHighlight={setListHoverId}
             />
           ) : (
@@ -397,29 +609,27 @@ export function App() {
               error={pathError}
               loading={pathLoading}
               onFocus={setFocused}
-              onPick={(hit, index) => void fillStop(hit, index)}
+              onPick={fillStop}
               onClear={(index) => {
-                setStops((current) => current.map((stop, slot) => (slot === index ? null : stop)));
+                const nextStops = stops.map((stop, slot) => (slot === index ? null : stop));
                 setFocused(index);
                 setPathError(null);
+                go({ ...nav, path: { ...nav.path, a: nextStops[0] ?? null, b: nextStops[1] ?? null } });
               }}
-              onKind={setPathKind}
-              onRegenerate={() => {
-                pathAvoid.current = pathPayload?.nodes.map((node) => node.id).join(">") ?? null;
-                setPathSeed(Date.now());
-              }}
-              onOpen={(type, id) => void openDetail(type, id)}
+              onKind={(kind) => go({ ...nav, path: { ...nav.path, kind } }, { replace: true })}
+              onRegenerate={() => void regenerate()}
+              onOpen={openDetail}
             />
           )}
-          {detail && (
+          {visibleDetail && (
             <Detail
-              record={detail}
+              record={visibleDetail}
               actions={detailActions}
-              onOpen={(type, id) => void openDetail(type, id)}
+              onOpen={openDetail}
               onMention={openMention}
             />
           )}
-          {!detail && missing && <MissingDetail mention={missing} />}
+          {!visibleDetail && missing && <MissingDetail mention={missing} />}
         </section>
         <section className="map">
           {mode === "explore" ? (
@@ -429,30 +639,19 @@ export function App() {
               highlightId={listHoverId}
               nodeCap={nodeCap}
               onNodeCapChange={setNodeCap}
-              onSelect={(type, id) => void openDetail(type, id)}
+              onSelect={openDetail}
               seedCount={seeds.length}
+              growth={growth}
+              growthKey={exploreKey}
+              onGrowth={rememberGrowth}
               onToggleSeed={(node) => {
                 if (node.seed) {
-                  setSeeds((current) => current.filter((seed) => !(seed.type === node.entityType && seed.id === node.discogsId)));
+                  removeSeed(nodeHit(node));
                   return;
                 }
-                void addSeed({
-                  type: node.entityType,
-                  id: node.discogsId,
-                  name: node.name,
-                  thumbUrl: null,
-                  disambiguator: null,
-                });
+                addSeed(nodeHit(node));
               }}
-              onReplaceSeed={(node) =>
-                replaceSeed({
-                  type: node.entityType,
-                  id: node.discogsId,
-                  name: node.name,
-                  thumbUrl: null,
-                  disambiguator: null,
-                })
-              }
+              onReplaceSeed={(node) => replaceSeed(nodeHit(node))}
               relatedType={seeds.every((seed) => seed.type === seeds[0]?.type) ? seeds[0]?.type : undefined}
               exploreMode={exploreMode}
               loading={exploreLoading}
@@ -465,7 +664,7 @@ export function App() {
               selectedId={selectedId}
               nodeCap={nodeCap}
               onNodeCapChange={setNodeCap}
-              onSelect={(type, id) => void openDetail(type, id)}
+              onSelect={openDetail}
               onExploreNode={exploreNode}
               emptyMessage={pathEmpty}
               emptyItalic={pathProblem != null || pathMissing}
@@ -476,7 +675,6 @@ export function App() {
           )}
         </section>
       </main>
-      </div>
-    </PlayerProvider>
+    </div>
   );
 }

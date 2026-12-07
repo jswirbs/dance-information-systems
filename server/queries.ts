@@ -1,6 +1,6 @@
 import type { Record as NeoRecord } from "neo4j-driver";
 import { asNumber, asString, asStrings, withSession } from "../shared/db.js";
-import type { EntityDetail, EntityType, ExploreMode, IssuedLabel, RelatedRow, ReleaseEdition, SearchHit, Seed } from "../shared/types.js";
+import type { EntityDetail, EntitySummary, EntityType, ExploreMode, IssuedLabel, RelatedRow, ReleaseEdition, SearchHit, Seed } from "../shared/types.js";
 import { aboutFromDiscogs } from "./discogsText.js";
 import { neoLabel, parseJson } from "./cypher.js";
 import {
@@ -891,6 +891,99 @@ async function artistAliasHits(id: number, seedName: string): Promise<Hit[]> {
     reason: { seedName, direct: `Alias of ${seedName}` },
     bridges: [],
   }));
+}
+
+const SUMMARY_CAP = 32;
+
+/** Names and thumbs for the ids in a shared link. Each result echoes the requested ref, including an edition id. */
+export async function summarizeEntities(refs: Seed[]): Promise<EntitySummary[]> {
+  const capped = refs.slice(0, SUMMARY_CAP);
+  const artists = capped.filter((ref) => ref.type === "artist").map((ref) => ref.id);
+  const labels = capped.filter((ref) => ref.type === "label").map((ref) => ref.id);
+  const releases = capped.filter((ref) => ref.type === "release").map((ref) => ref.id);
+  const [artistRows, labelRows, releaseRows] = await Promise.all([
+    artists.length === 0
+      ? Promise.resolve([])
+      : run(
+          `UNWIND $ids AS id
+           OPTIONAL MATCH (n:Artist {discogsId: id})
+           RETURN id AS id, n.name AS name, n.thumbUrl AS thumbUrl, n.realname AS realname`,
+          { ids: artists },
+        ),
+    labels.length === 0
+      ? Promise.resolve([])
+      : run(
+          `UNWIND $ids AS id
+           OPTIONAL MATCH (n:Label {discogsId: id})
+           RETURN id AS id, n.name AS name, n.thumbUrl AS thumbUrl`,
+          { ids: labels },
+        ),
+    releases.length === 0
+      ? Promise.resolve([])
+      : run(
+          `UNWIND $ids AS id
+           OPTIONAL MATCH (e:Edition {discogsId: id})-[:OF]->(fromEdition:Release)
+           OPTIONAL MATCH (direct:Release {discogsId: id})
+           WITH id, e, coalesce(fromEdition, direct) AS album
+           RETURN id AS id, album.title AS name,
+                  coalesce(e.thumbUrl, album.thumbUrl) AS thumbUrl,
+                  album.year AS year, coalesce(e.country, album.country) AS country`,
+          { ids: releases },
+        ),
+  ]);
+  const found = new Map<string, EntitySummary>();
+  for (const record of artistRows) {
+    const id = asNumber(record.get("id"));
+    const name = asString(record.get("name"));
+    if (id == null) continue;
+    found.set(`artist:${id}`, {
+      type: "artist",
+      id,
+      name: name ?? "",
+      thumbUrl: asString(record.get("thumbUrl")),
+      disambiguator: asString(record.get("realname")),
+      missing: name == null,
+    });
+  }
+  for (const record of labelRows) {
+    const id = asNumber(record.get("id"));
+    const name = asString(record.get("name"));
+    if (id == null) continue;
+    found.set(`label:${id}`, {
+      type: "label",
+      id,
+      name: name ?? "",
+      thumbUrl: asString(record.get("thumbUrl")),
+      disambiguator: null,
+      missing: name == null,
+    });
+  }
+  for (const record of releaseRows) {
+    const id = asNumber(record.get("id"));
+    const name = asString(record.get("name"));
+    if (id == null) continue;
+    const parts = [asNumber(record.get("year")), asString(record.get("country"))].filter((part) => part != null);
+    found.set(`release:${id}`, {
+      type: "release",
+      id,
+      name: name ?? "",
+      thumbUrl: asString(record.get("thumbUrl")),
+      disambiguator: parts.length > 0 ? parts.join(" · ") : null,
+      missing: name == null,
+    });
+  }
+  return capped.map((ref) => {
+    return (
+      found.get(`${ref.type}:${ref.id}`) ?? {
+        type: ref.type,
+        id: ref.id,
+        name: "",
+        thumbUrl: null,
+        disambiguator: null,
+        missing: true,
+      }
+    );
+  });
 }
 
 export async function lookupName(seed: Seed): Promise<string> {

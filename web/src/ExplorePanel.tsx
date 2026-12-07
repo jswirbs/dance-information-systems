@@ -38,7 +38,7 @@ export function ExplorePanel({
               className={`chip ${seed.type}`}
               onClick={() => onRemoveSeed(seed)}
             >
-              {seed.name}
+              {seed.name || "…"}
               <span aria-hidden="true"> ×</span>
             </button>
           ))}

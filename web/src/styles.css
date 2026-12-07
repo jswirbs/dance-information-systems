@@ -408,6 +408,7 @@ main {
   border-bottom: 1px solid var(--divider);
   cursor: pointer;
 }
+.playlist-row:last-child { border-bottom: 0; }
 .rows .playlist-row > .play-toggle-wrap { flex: none; }
 .rows .playlist-row .play-toggle {
   width: 22px;
@@ -759,7 +760,12 @@ main {
   .graph-settings-toggle svg { transition: transform 240ms ease; }
 }
 
-.graph-frame { position: absolute; inset: 0; }
+.graph-frame {
+  position: absolute;
+  inset: 0;
+  /* A long-press opens the node menu. Without this, the browser shows its own callout. */
+  -webkit-touch-callout: none;
+}
 .graph-play,
 .graph-expand {
   position: absolute;

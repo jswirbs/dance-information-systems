@@ -13,8 +13,22 @@ export function ReleaseTracks({
   record: EntityDetail;
   onOpen: (type: EntityType, id: number) => void;
 }) {
-  const source = releaseSource(record.id);
-  const items = useMemo(() => playablesFromRelease(record), [record]);
+  const editionId = record.editionId ?? record.id;
+  const source = releaseSource(editionId);
+  const items = useMemo(
+    () =>
+      playablesFromRelease(
+        {
+          id: editionId,
+          name: record.name,
+          tracklist: record.tracklist,
+          credits: record.credits,
+          videos: record.videos,
+        },
+        record.id,
+      ),
+    [editionId, record],
+  );
   const { session, resolving, failed, playAt } = usePlayback(source, items);
   useEffect(() => {
     if (record.tracklist.length > 0) warmupYouTube();
@@ -24,7 +38,7 @@ export function ReleaseTracks({
     <ol className="tracks">
       {record.tracklist.map((track, index) => {
         const playable = Boolean(track.title.trim());
-        const active = session?.index === index;
+        const active = session != null && items[index]?.key === session.trackKey;
         const showPause = active && !session?.paused;
         return (
           <li key={`${track.position}-${track.title}-${index}`}>

@@ -1,11 +1,16 @@
 import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { EntityType } from "../../shared/types";
 import { YouTubePlayer } from "./PathPlayer";
+import { parseOptionalBool, serializeOptionalBool, usePref } from "./prefs";
 import { resolveYouTubeId } from "./youtubeResolve";
 
 export type PlayerSession = {
   source: string;
   index: number;
+  /** Key of the track inside `queue`. Row highlight matches this, not the live list index. */
+  trackKey: string;
+  /** Copy of the queue taken when playback started. Next and previous keep using it. */
+  queue: Playable[];
   videoId: string;
   paused: boolean;
   title: string;
@@ -15,13 +20,18 @@ export type PlayerSession = {
   releaseName: string | null;
   canPrev: boolean;
   canNext: boolean;
+  /** Graph node id of the entity whose play button started this queue, such as `label:12`. Null for the path playlist. */
+  anchor: string | null;
 };
 
-export type PlayerStart = Omit<PlayerSession, "paused" | "meta" | "releaseId" | "releaseName"> & {
+export type PlayerStart = Omit<PlayerSession, "paused" | "meta" | "releaseId" | "releaseName" | "trackKey" | "queue" | "anchor"> & {
+  trackKey: string;
+  queue: Playable[];
   paused?: boolean;
   meta?: string | null;
   releaseId?: number | null;
   releaseName?: string | null;
+  anchor?: string | null;
 };
 
 export type PlayingArtist = { id: number | null; name: string };
@@ -50,7 +60,7 @@ type PlayerApi = {
   play: (next: PlayerStart) => void;
   setPaused: (paused: boolean) => void;
   stop: (source?: string) => void;
-  setQueue: (source: string, items: Playable[]) => void;
+  setQueue: (source: string, items: Playable[], anchor?: string | null) => void;
   playAt: (source: string, index: number) => Promise<boolean>;
   activity: QueueActivity;
 };
@@ -67,11 +77,21 @@ export function PlayerProvider({
   const [session, setSession] = useState<PlayerSession | null>(null);
   const sessionRef = useRef(session);
   sessionRef.current = session;
-  const [videoOpen, setVideoOpen] = useState(() =>
-    typeof window === "undefined" ? true : window.matchMedia("(min-width: 901px)").matches,
+  const [storedVideo, setStoredVideo] = usePref<boolean | null>("dis-player-video", null, parseOptionalBool, serializeOptionalBool);
+  const [videoOpen, setVideoOpenState] = useState(() => storedVideo ?? defaultVideoOpen());
+  useEffect(() => {
+    if (storedVideo != null) setVideoOpenState(storedVideo);
+  }, [storedVideo]);
+  const setVideoOpen = useCallback(
+    (open: boolean) => {
+      setStoredVideo(open);
+      setVideoOpenState(open);
+    },
+    [setStoredVideo],
   );
   const [activity, setActivity] = useState<QueueActivity>({ resolving: null, failed: {} });
   const queues = useRef(new Map<string, Playable[]>());
+  const anchors = useRef(new Map<string, string | null>());
   const queueKeys = useRef(new Map<string, string>());
   const videoCache = useRef(new Map<string, string>());
   const loadToken = useRef(0);
@@ -81,6 +101,8 @@ export function PlayerProvider({
     setSession({
       source: next.source,
       index: next.index,
+      trackKey: next.trackKey,
+      queue: next.queue,
       videoId: next.videoId,
       paused: next.paused ?? false,
       title: next.title,
@@ -90,6 +112,7 @@ export function PlayerProvider({
       releaseName: next.releaseName ?? null,
       canPrev: next.canPrev,
       canNext: next.canNext,
+      anchor: next.anchor ?? null,
     });
   }, []);
 
@@ -104,37 +127,38 @@ export function PlayerProvider({
     });
   }, []);
 
-  const stopRef = useRef(stop);
-  stopRef.current = stop;
-
-  const setQueue = useCallback((source: string, items: Playable[]) => {
+  const setQueue = useCallback((source: string, items: Playable[], anchor?: string | null) => {
     queues.current.set(source, items);
+    if (anchor !== undefined) anchors.current.set(source, anchor);
     const key = items.map((item) => item.key).join("|");
     const previous = queueKeys.current.get(source);
     queueKeys.current.set(source, key);
     if (previous == null || previous === key) return;
+    // The playing session keeps the queue it started with. A list re-registering
+    // under the same source (another edition, an empty path while a fetch is in
+    // flight) must not stop playback or retarget next and previous.
     setActivity((current) => ({
       resolving: current.resolving?.source === source ? null : current.resolving,
       failed: { ...current.failed, [source]: [] },
     }));
-    if (sessionRef.current?.source === source) stopRef.current(source);
   }, []);
 
   const playAt = useCallback(
     async (source: string, index: number): Promise<boolean> => {
       const current = sessionRef.current;
       if (resolvingRef.current?.source === source && resolvingRef.current.index === index) return false;
-      if (current?.source === source && current.index === index) {
+      const requested = queues.current.get(source)?.[index];
+      if (current?.source === source && requested && current.trackKey === requested.key) {
         setPaused(!current.paused);
         return true;
       }
-      return loadAt(source, index);
+      return loadFrom(source, queues.current.get(source) ?? [], index);
     },
     [setPaused],
   );
 
-  async function loadAt(source: string, index: number): Promise<boolean> {
-    const track = queues.current.get(source)?.[index];
+  async function loadFrom(source: string, items: Playable[], index: number): Promise<boolean> {
+    const track = items[index];
     if (!track || (!track.videoSrc && !track.searchQuery)) return false;
     const token = ++loadToken.current;
     resolvingRef.current = { source, index };
@@ -153,10 +177,12 @@ export function PlayerProvider({
       });
       return false;
     }
-    const items = queues.current.get(source) ?? [];
+    const queue = items.slice();
     play({
       source,
       index,
+      trackKey: track.key,
+      queue,
       videoId,
       title: track.title,
       artists: track.artists,
@@ -164,7 +190,8 @@ export function PlayerProvider({
       releaseName: track.releaseName,
       meta: track.meta,
       canPrev: index > 0,
-      canNext: index < items.length - 1,
+      canNext: index < queue.length - 1,
+      anchor: anchors.current.get(source) ?? null,
     });
     return true;
   }
@@ -177,12 +204,14 @@ export function PlayerProvider({
     return videoId;
   }
 
-  async function skip(source: string, from: number, step: 1 | -1, closeIfNone: boolean) {
-    const items = queues.current.get(source) ?? [];
-    for (let index = from + step; index >= 0 && index < items.length; index += step) {
-      if (await loadAt(source, index)) return;
+  async function skip(step: 1 | -1, closeIfNone: boolean) {
+    const current = sessionRef.current;
+    if (!current) return;
+    const items = current.queue;
+    for (let index = current.index + step; index >= 0 && index < items.length; index += step) {
+      if (await loadFrom(current.source, items, index)) return;
     }
-    if (closeIfNone) stop(source);
+    if (closeIfNone) stop();
   }
 
   const value = useMemo(
@@ -210,18 +239,9 @@ export function PlayerProvider({
           onClose={() => stop()}
           onPaused={() => setPaused(true)}
           onPlaying={() => setPaused(false)}
-          onPrev={() => {
-            const current = sessionRef.current;
-            if (current) void skip(current.source, current.index, -1, false);
-          }}
-          onNext={() => {
-            const current = sessionRef.current;
-            if (current) void skip(current.source, current.index, 1, false);
-          }}
-          onEnded={() => {
-            const current = sessionRef.current;
-            if (current) void skip(current.source, current.index, 1, true);
-          }}
+          onPrev={() => void skip(-1, false)}
+          onNext={() => void skip(1, false)}
+          onEnded={() => void skip(1, true)}
         />
       )}
     </PlayerContext.Provider>
@@ -411,6 +431,10 @@ function ExpandVideoIcon() {
       <path d="M8 4H4v4M16 4h4v4M4 16v4h4M20 16v4h-4" />
     </svg>
   );
+}
+
+function defaultVideoOpen(): boolean {
+  return typeof window === "undefined" ? true : window.matchMedia("(min-width: 901px)").matches;
 }
 
 function CollapseVideoIcon() {

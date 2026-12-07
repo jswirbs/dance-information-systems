@@ -197,7 +197,7 @@ export function PathPanel({
                   />
                 ) : (
                   <button type="button" className="path-slot-value" onClick={() => focusSlot(index)}>
-                    <strong>{stop.name}</strong>
+                    <strong>{stop.name || "…"}</strong>
                     <small>{stop.type}</small>
                   </button>
                 )}
@@ -253,7 +253,7 @@ export function PathPanel({
         <>
           <hr className="path-rule" />
           <section className="path-playlist">
-            <h2>{stops[0] && stops[1] ? `Playlist from ${stops[0].name} to ${stops[1].name}` : "Playlist"}</h2>
+            <h2>{stops[0] && stops[1] ? `Playlist from ${stops[0].name || "…"} to ${stops[1].name || "…"}` : "Playlist"}</h2>
             {empty ? (
               <div className={`path-empty${empty.tone === "plain" ? "" : " loading-note"}`}>
                 <p>
@@ -274,8 +274,8 @@ export function PathPanel({
                       key={`${track.hopIndex}:${track.releaseId}:${track.title}`}
                       track={track}
                       thumbUrl={thumbs.get(track.releaseId) ?? null}
-                      active={session?.index === index}
-                      paused={session?.index === index ? session.paused : true}
+                      active={session != null && items[index]?.key === session.trackKey}
+                      paused={session != null && items[index]?.key === session.trackKey ? session.paused : true}
                       busy={resolving === index}
                       missing={failed.includes(index)}
                       onOpen={onOpen}

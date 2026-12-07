@@ -16,6 +16,10 @@ export type SearchHit = {
   disambiguator: string | null;
 };
 
+export type EntitySummary = SearchHit & {
+  missing: boolean;
+};
+
 export type ReasonPiece = {
   seedName: string;
   text: string;
@@ -93,6 +97,8 @@ export type PathPayload = {
   links: GraphLink[];
   rows: RelatedRow[];
   tracks: PathTrack[];
+  /** Seed of the attempt that produced this walk. A later request with this seed and no `avoid` repeats it. */
+  appliedSeed: number;
   fallback?: "shortest";
   // Set when a regenerate was asked to avoid the route already on screen and
   // every attempt came back as that same walk.

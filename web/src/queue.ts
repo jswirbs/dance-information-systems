@@ -2,16 +2,17 @@ import type { Credit, PlaybackRelease, Track, VideoLink } from "../../shared/typ
 import { titlesMatch } from "../../shared/youtube";
 import type { Playable, PlayingArtist } from "./player";
 
-export function releaseSource(id: number): string {
-  return `release:release:${id}`;
+/** Queue source for one pressing. A different edition does not share the playing session. */
+export function releaseSource(editionId: number): string {
+  return `edition:${editionId}`;
 }
 
-export function playablesFromRelease(release: PlaybackRelease): Playable[] {
+export function playablesFromRelease(release: PlaybackRelease, albumId = release.id): Playable[] {
   return release.tracklist.map((track, index) => ({
     key: `${release.id}:${index}:${track.title}`,
     title: track.title,
     artists: trackArtists(release, track),
-    releaseId: release.id,
+    releaseId: albumId,
     releaseName: release.name,
     meta: [track.position, track.duration].filter(Boolean).join(" · ") || null,
     videoSrc: matchingVideoSrc(release.videos, track),

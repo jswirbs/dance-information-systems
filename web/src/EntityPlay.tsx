@@ -82,15 +82,20 @@ export function EntityPlayButton({
 
   const payload = local ?? remote;
   const release = payload && "release" in payload ? payload.release : null;
-  const items = useMemo(() => (release ? playablesFromRelease(release) : []), [release]);
+  const albumId = type === "release" && record?.type === "release" ? record.id : null;
+  const items = useMemo(
+    () => (release ? playablesFromRelease(release, albumId ?? release.id) : []),
+    [release, albumId],
+  );
   const start = release ? firstTitledTrackIndex(release.tracklist) : -1;
   const source = type === "release" ? releaseSource(id) : release ? releaseSource(release.id) : null;
+  const anchor = `${type}:${type === "release" ? (albumId ?? id) : id}`;
   const { setQueue } = player;
 
   useEffect(() => {
     if (!source || start < 0) return;
-    setQueue(source, items);
-  }, [source, items, start, setQueue]);
+    setQueue(source, items, anchor);
+  }, [source, items, start, setQueue, anchor]);
 
   useEffect(() => {
     if (start >= 0) warmupYouTube();
@@ -115,7 +120,8 @@ export function EntityPlayButton({
     if (problem === "no_release" || problem === "no_tracks") return;
     const playing = player.session?.source === source ? player.session : null;
     if (playing && source) {
-      await player.playAt(source, playing.index);
+      const index = items.findIndex((item) => item.key === playing.trackKey);
+      await player.playAt(source, index >= 0 ? index : playing.index);
       return;
     }
     setStarting(true);
@@ -129,14 +135,14 @@ export function EntityPlayButton({
         setRemote(next);
         return;
       }
-      const queue = playablesFromRelease(next.release);
+      const queue = playablesFromRelease(next.release, albumId ?? next.release.id);
       const index = firstTitledTrackIndex(next.release.tracklist);
       if (index < 0) {
         setRemote(next);
         return;
       }
       const queueSource = releaseSource(next.release.id);
-      setQueue(queueSource, queue);
+      setQueue(queueSource, queue, anchor);
       await player.playAt(queueSource, index);
     } finally {
       setStarting(false);

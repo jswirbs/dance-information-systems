@@ -8,7 +8,7 @@ import { graphFor } from "./graph.js";
 import { ensureImage } from "./images.js";
 import { catalogPath, isQueryTimeout, PathRequestError } from "./path.js";
 import { playbackFor } from "./playback.js";
-import { entityDetail, exploreRows, search } from "./queries.js";
+import { entityDetail, exploreRows, search, summarizeEntities } from "./queries.js";
 import { searchYouTube } from "./youtube.js";
 
 const app = new Hono();
@@ -64,6 +64,11 @@ app.post("/api/expand", async (c) => {
   return c.json(await expandAround({ type, id }, present, limit));
 });
 
+app.get("/api/entities/summary", async (c) => {
+  const refs = parseSummaryRefs(c.req.query("refs"));
+  return c.json(await summarizeEntities(refs));
+});
+
 app.get("/api/entities/:type/:id/playback", async (c) => {
   const type = parseType(c.req.param("type"));
   const id = Number(c.req.param("id"));
@@ -99,6 +104,18 @@ const hostname = process.env.HOST ?? "127.0.0.1";
 serve({ fetch: app.fetch, port, hostname }, () => {
   console.log(`API listening on http://${hostname}:${port}`);
 });
+
+function parseSummaryRefs(value: string | undefined): Seed[] {
+  if (!value) return [];
+  const refs: Seed[] = [];
+  for (const part of value.split(",")) {
+    if (refs.length >= 32) break;
+    const match = /^(artist|label|release):(\d+)$/.exec(part.trim());
+    if (!match) continue;
+    refs.push({ type: match[1] as EntityType, id: Number(match[2]) });
+  }
+  return refs;
+}
 
 function parseMode(value: unknown): ExploreMode | null {
   return value === "connections" || value === "related" ? value : null;
