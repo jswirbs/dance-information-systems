@@ -11,7 +11,9 @@ export function ExplorePanel({
   error,
   loading,
   onRemoveSeed,
+  relatedType,
   onMode,
+  onRelated,
   onOpen,
   onHighlight,
 }: {
@@ -21,7 +23,9 @@ export function ExplorePanel({
   error: string | null;
   loading: boolean;
   onRemoveSeed: (seed: SearchHit) => void;
+  relatedType: EntityType | null;
   onMode: (mode: ExploreMode) => void;
+  onRelated: (type: EntityType) => void;
   onOpen: (type: EntityType, id: number) => void;
   onHighlight?: (id: string | null) => void;
 }) {
@@ -51,9 +55,22 @@ export function ExplorePanel({
             <button type="button" role="tab" aria-selected={mode === "connections"} onClick={() => onMode("connections")}>
               Connections
             </button>
-            <button type="button" role="tab" aria-selected={mode === "related"} onClick={() => onMode("related")}>
-              {relatedLabel(seeds)}
-            </button>
+            {relatedTargets(seeds).map((type) => (
+              <button
+                key={type}
+                type="button"
+                role="tab"
+                aria-selected={mode === "related" && relatedType === type}
+                onClick={() => onRelated(type)}
+              >
+                Related {type}s
+              </button>
+            ))}
+            {relatedTargets(seeds).length === 0 && (
+              <button type="button" role="tab" aria-selected={mode === "related"} onClick={() => onMode("related")}>
+                Related
+              </button>
+            )}
           </div>
           {error && <p className="error">{error}</p>}
           {loading && !error && (
@@ -116,10 +133,12 @@ function graphIdFrom(target: EventTarget | null): string | null {
   return target.closest<HTMLElement>("[data-graph-id]")?.dataset.graphId ?? null;
 }
 
-function relatedLabel(seeds: SearchHit[]): string {
-  const type = seeds[0]?.type;
-  if (type && seeds.every((seed) => seed.type === type)) return `Related ${type}s`;
-  return "Related";
+function relatedTargets(seeds: SearchHit[]): EntityType[] {
+  const types: EntityType[] = [];
+  for (const seed of seeds) {
+    if (!types.includes(seed.type)) types.push(seed.type);
+  }
+  return types;
 }
 
 function ScoreMark({ value, note }: { value: number; note: string }) {

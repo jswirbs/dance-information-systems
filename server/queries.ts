@@ -3,6 +3,7 @@ import { asNumber, asString, asStrings, withSession } from "../shared/db.js";
 import type { EntityDetail, EntitySummary, EntityType, ExploreMode, IssuedLabel, RelatedRow, ReleaseEdition, SearchHit, Seed } from "../shared/types.js";
 import { aboutFromDiscogs } from "./discogsText.js";
 import { neoLabel, parseJson } from "./cypher.js";
+import { catalogScore, orderConnectionReleases, releaseTieScore, type TieRole } from "./rank.js";
 import {
   catalogLine,
   creditSentence,
@@ -15,8 +16,9 @@ import {
 } from "./reasons.js";
 
 export type DetailedRow = RelatedRow & {
-  bridges: { type: EntityType; id: number; name: string }[];
-  partials: { seed: Seed; score: number }[];
+  bridges: { type: EntityType; id: number; name: string; weight: number }[];
+  sharedReleases: ReleaseBridge[];
+  partials: { seed: Seed; score: number; similar: boolean }[];
 };
 
 type Hit = {
@@ -30,7 +32,7 @@ type Hit = {
   genres: string[];
   styles: string[];
   reason: ReasonInput;
-  bridges: { type: EntityType; id: number; name: string }[];
+  bridges: { type: EntityType; id: number; name: string; weight?: number }[];
 };
 
 const EMPTY_CARD = { year: null, country: null, genres: [] as string[], styles: [] as string[] };
@@ -65,7 +67,7 @@ export async function search(q: string): Promise<SearchHit[]> {
 
 export async function related(seeds: Seed[], target: EntityType, limit = 25): Promise<RelatedRow[]> {
   const detailed = await relatedDetailed(seeds, target, limit);
-  return detailed.map(({ bridges: _bridges, partials: _partials, ...row }) => row);
+  return detailed.map(withoutGraphFields);
 }
 
 type Bucket = {
@@ -79,8 +81,9 @@ type Bucket = {
   genres: string[];
   styles: string[];
   bridges: DetailedRow["bridges"];
+  sharedReleases: ReleaseBridge[];
   inputs: ReasonInput[];
-  partials: { seed: Seed; score: number }[];
+  partials: { seed: Seed; score: number; similar: boolean }[];
 };
 
 /** Merge one neighborhood per seed. Direct release lists score 1 per seed and then sort by year. */
@@ -99,13 +102,14 @@ export async function resolveSeed(seed: Seed): Promise<Seed> {
 export async function relatedDetailed(seeds: Seed[], target: EntityType, limit = 25): Promise<DetailedRow[]> {
   seeds = uniqueSeeds(await Promise.all(seeds.map(resolveSeed)));
   const excluded = await excludedKeys(seeds, true);
-
+  const drop = exclusionsFor(seeds);
   const tagged: TaggedHit[] = [];
   for (const seed of seeds) {
     const seedName = await lookupName(seed);
-    for (const hit of await walk(seed, seedName, target)) tagged.push({ ...hit, seed });
+    const similar = seed.type === target;
+    const hits = similar ? await walk(seed, seedName, target, undefined, drop) : await catalogToward(seed, seedName, target);
+    for (const hit of hits) tagged.push({ ...hit, seed, similar });
   }
-
   return rowsFromTagged(
     tagged.filter((hit) => !excluded.has(`${hit.type}:${hit.id}`)),
     limit,
@@ -113,35 +117,37 @@ export async function relatedDetailed(seeds: Seed[], target: EntityType, limit =
   );
 }
 
-/** Side list for explore. Connections is each seed's one-hop neighbors. Related is same-type peers. */
-export async function exploreRows(seeds: Seed[], mode: ExploreMode, limit = 25): Promise<RelatedRow[]> {
+/** Side list for explore. Connections is each seed's catalog. Related scores every seed toward one target type. */
+export async function exploreRows(seeds: Seed[], mode: ExploreMode, limit = 25, target?: EntityType): Promise<RelatedRow[]> {
   seeds = uniqueSeeds(await Promise.all(seeds.map(resolveSeed)));
   if (seeds.length === 0) return [];
   const excluded = await excludedKeys(seeds, mode === "related");
-  const sameType = seeds.every((seed) => seed.type === seeds[0].type);
-  if (mode === "related" && sameType) {
-    const groups = await Promise.all(seeds.map((seed) => peerHits(seed, excluded)));
-    const tagged = groups.flatMap((hits, index) => hits.map((hit) => ({ ...hit, seed: seeds[index] })));
-    return rowsFromTagged(tagged, limit, "score").map(withoutGraphFields);
+  if (mode === "related") {
+    const chosen = target && seeds.some((seed) => seed.type === target) ? target : seeds[0]!.type;
+    return (await relatedDetailed(seeds, chosen, limit)).map(withoutGraphFields);
   }
-  const room = mode === "connections" ? Math.max(0, limit - seeds.length) : limit;
+  const shared = seeds.length >= 2 ? await sharedConnectionReleases(seeds, excluded) : [];
+  const sharedIds = new Set(shared.map((row) => `release:${row.id}`));
+  const room = Math.max(0, limit - seeds.length - shared.length);
   const budgets = splitShares(room, seeds.length);
   const groups = await Promise.all(
-    seeds.map((seed, index) =>
-      mode === "connections" ? connectionHits(seed, budgets[index], excluded) : peerHits(seed, excluded),
-    ),
+    seeds.map((seed, index) => connectionHits(seed, (budgets[index] ?? 0) + shared.length, excluded)),
   );
   const tagged = groups.flatMap((hits, index) =>
-    hits.slice(0, budgets[index]).map((hit) => ({ ...hit, seed: seeds[index] })),
+    hits
+      .filter((hit) => !sharedIds.has(`${hit.type}:${hit.id}`))
+      .slice(0, budgets[index])
+      .map((hit) => ({ ...hit, seed: seeds[index]! })),
   );
-  return rowsFromTagged(tagged, limit, "seen").map(withoutGraphFields);
+  const rest = rowsFromTagged(tagged, room, "seen").map(withoutGraphFields);
+  return [...shared, ...rest].slice(0, limit);
 }
 
-async function peerHits(seed: Seed, excluded: Set<string>): Promise<Hit[]> {
-  const hits = await walk(seed, await lookupName(seed), seed.type);
-  return hits
-    .filter((hit) => !excluded.has(`${hit.type}:${hit.id}`))
-    .sort((a, b) => b.score - a.score || (b.year ?? -1) - (a.year ?? -1) || a.name.localeCompare(b.name));
+function exclusionsFor(seeds: Seed[]): { labelIds: number[]; artistIds: number[] } {
+  return {
+    labelIds: seeds.filter((seed) => seed.type === "label").map((seed) => seed.id),
+    artistIds: seeds.filter((seed) => seed.type === "artist").map((seed) => seed.id),
+  };
 }
 
 async function connectionHits(seed: Seed, limit: number, excluded: Set<string>): Promise<Hit[]> {
@@ -178,7 +184,7 @@ function splitShares(total: number, count: number): number[] {
   return Array.from({ length: count }, (_, index) => base + (index < extra ? 1 : 0));
 }
 
-type TaggedHit = Hit & { seed: Seed };
+type TaggedHit = Hit & { seed: Seed; similar?: boolean };
 
 function rowsFromTagged(tagged: TaggedHit[], limit: number, order: "score" | "seen"): DetailedRow[] {
   const merged = new Map<string, Bucket>();
@@ -196,15 +202,17 @@ function rowsFromTagged(tagged: TaggedHit[], limit: number, order: "score" | "se
         country: hit.country,
         genres: hit.genres,
         styles: hit.styles,
-        bridges: [...hit.bridges],
+        bridges: hit.bridges.map((bridge) => ({ ...bridge, weight: bridge.weight ?? 0 })),
+        sharedReleases: [...(hit.reason.sharedReleases ?? [])],
         inputs: [hit.reason],
-        partials: [{ seed: hit.seed, score: hit.score }],
+        partials: [{ seed: hit.seed, score: hit.score, similar: hit.similar !== false }],
       });
     } else {
       current.score += hit.score;
-      current.bridges.push(...hit.bridges);
+      current.bridges.push(...hit.bridges.map((bridge) => ({ ...bridge, weight: bridge.weight ?? 0 })));
+      current.sharedReleases.push(...(hit.reason.sharedReleases ?? []));
       current.inputs.push(hit.reason);
-      current.partials.push({ seed: hit.seed, score: hit.score });
+      current.partials.push({ seed: hit.seed, score: hit.score, similar: hit.similar !== false });
     }
   }
 
@@ -223,7 +231,10 @@ function rowsFromTagged(tagged: TaggedHit[], limit: number, order: "score" | "se
       country: row.country,
       genres: row.genres,
       styles: row.styles,
-      bridges: uniqueBridges(row.bridges).slice(0, 6),
+      bridges: uniqueBridges(row.bridges)
+        .sort((a, b) => b.weight - a.weight || a.name.localeCompare(b.name))
+        .slice(0, 6),
+      sharedReleases: uniqueReleases(row.sharedReleases),
       partials: row.partials.filter((partial) => partial.score > 0),
     };
   });
@@ -234,14 +245,22 @@ function rowsFromTagged(tagged: TaggedHit[], limit: number, order: "score" | "se
 }
 
 function withoutGraphFields(row: DetailedRow): RelatedRow {
-  const { bridges: _bridges, partials: _partials, ...rest } = row;
+  const { bridges: _bridges, partials: _partials, sharedReleases: _sharedReleases, ...rest } = row;
   return rest;
 }
 
-async function walk(seed: Seed, seedName: string, target: EntityType, limit?: number): Promise<Hit[]> {
-  if (seed.type === "label" && target === "label") return similarLabels(seed.id, seedName);
-  if (seed.type === "artist" && target === "artist") return similarArtists(seed.id, seedName);
-  if (seed.type === "release" && target === "release") return similarReleases(seed.id, seedName);
+async function walk(
+  seed: Seed,
+  seedName: string,
+  target: EntityType,
+  limit?: number,
+  drop?: { labelIds: number[]; artistIds: number[] },
+): Promise<Hit[]> {
+  const labelIds = drop?.labelIds ?? [];
+  const artistIds = drop?.artistIds ?? [];
+  if (seed.type === "label" && target === "label") return similarLabels(seed.id, seedName, artistIds);
+  if (seed.type === "artist" && target === "artist") return similarArtists(seed.id, seedName, labelIds);
+  if (seed.type === "release" && target === "release") return similarReleases(seed.id, seedName, labelIds, artistIds);
   if (seed.type === "label" && target === "artist") return artistsOnLabel(seed.id, seedName, limit);
   if (seed.type === "label" && target === "release") return releasesOnLabel(seed.id, seedName, limit);
   if (seed.type === "artist" && target === "label") return labelsForArtist(seed.id, seedName, limit);
@@ -250,10 +269,10 @@ async function walk(seed: Seed, seedName: string, target: EntityType, limit?: nu
   return labelsOnRelease(seed.id, seedName);
 }
 
-async function similarLabels(id: number, seedName: string): Promise<Hit[]> {
+async function similarLabels(id: number, seedName: string, excludedArtistIds: number[] = []): Promise<Hit[]> {
   const shared = await run(
     `MATCH (seed:Label {discogsId: $id})-[:ISSUED]->(r:Release)<-[c:PRIMARY_ON|APPEARS_ON]-(a:Artist)
-     WHERE coalesce(a.bridge, false) = false
+     WHERE coalesce(a.bridge, false) = false AND NOT a.discogsId IN $excludedArtistIds
      WITH seed, a, count(DISTINCT CASE WHEN c:PRIMARY_ON THEN r END) AS primaryHere
      WITH seed, a, primaryHere > 0 AS seedPrimary
      MATCH (a)-[c2:PRIMARY_ON|APPEARS_ON]->(r2:Release)<-[:ISSUED]-(other:Label)
@@ -270,7 +289,7 @@ async function similarLabels(id: number, seedName: string): Promise<Hit[]> {
             sum(weight) AS score
      ORDER BY score DESC
      LIMIT 40`,
-    { id },
+    { id, excludedArtistIds },
   );
   const family = await run(
     `MATCH (seed:Label {discogsId: $id})
@@ -290,7 +309,7 @@ async function similarLabels(id: number, seedName: string): Promise<Hit[]> {
       sharedArtists: bridges,
       score: { kind: "roster", artistCount: bridges.length, artistPoints: num(record, "score"), family: null },
     });
-    hit.bridges = bridges.map((bridge) => ({ type: "artist", id: bridge.id, name: bridge.name }));
+    hit.bridges = bridges.map((bridge) => ({ type: "artist", id: bridge.id, name: bridge.name, weight: bridge.weight }));
     hits.set(hit.id, hit);
   }
   for (const record of family) {
@@ -320,11 +339,11 @@ async function similarLabels(id: number, seedName: string): Promise<Hit[]> {
   return [...hits.values()];
 }
 
-async function similarArtists(id: number, seedName: string): Promise<Hit[]> {
+async function similarArtists(id: number, seedName: string, excludedLabelIds: number[] = []): Promise<Hit[]> {
   const aliasIds = (await artistAliases(id)).map((alias) => alias.id);
   const labels = await run(
     `MATCH (seed:Artist {discogsId: $id})-[c:PRIMARY_ON|APPEARS_ON]->(r:Release)<-[:ISSUED]-(l:Label)
-     WHERE coalesce(l.denied, false) = false
+     WHERE coalesce(l.denied, false) = false AND NOT l.discogsId IN $excludedLabelIds
      WITH seed, l, count(DISTINCT CASE WHEN c:PRIMARY_ON THEN r END) AS seedPrimary
      WITH seed, l, seedPrimary > 0 AS seedHasPrimary
      MATCH (other:Artist)-[c2:PRIMARY_ON|APPEARS_ON]->(r2:Release)<-[:ISSUED]-(l)
@@ -342,14 +361,17 @@ async function similarArtists(id: number, seedName: string): Promise<Hit[]> {
             sum(CASE WHEN points < 1.0 THEN 1 ELSE 0 END) AS appearLabels
      ORDER BY score DESC
      LIMIT 80`,
-    { id, aliasIds },
+    { id, aliasIds, excludedLabelIds },
   );
   const sharedReleases = await run(
     `MATCH (seed:Artist {discogsId: $id})-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)<-[c2:PRIMARY_ON|APPEARS_ON|REMIXED]-(other:Artist)
      WHERE other <> seed AND NOT other.discogsId IN $aliasIds AND coalesce(other.bridge, false) = false
      WITH other, r,
           max(CASE WHEN (c:REMIXED AND c.role = 'Remix') OR (c2:REMIXED AND c2.role = 'Remix') THEN 1 ELSE 0 END) AS remix
-     WITH other, collect({id: r.discogsId, title: r.title, remix: remix = 1}) AS releases
+     OPTIONAL MATCH (l:Label)-[:ISSUED]->(r)
+     WHERE coalesce(l.denied, false) = false
+     WITH other, r, remix, collect(DISTINCT l.discogsId) AS labelIds
+     WITH other, collect({id: r.discogsId, title: r.title, remix: remix = 1, year: r.year, labelIds: labelIds}) AS releases
      RETURN other.discogsId AS id, other.name AS name, other.thumbUrl AS thumbUrl,
             releases, toFloat(size(releases)) * 2.0 AS score
      ORDER BY score DESC
@@ -370,7 +392,7 @@ async function similarArtists(id: number, seedName: string): Promise<Hit[]> {
         sharedReleases: 0,
       },
     });
-    hit.bridges = bridges.map((bridge) => ({ type: "label", id: bridge.id, name: bridge.name }));
+    hit.bridges = bridges.map((bridge) => ({ type: "label", id: bridge.id, name: bridge.name, weight: bridge.weight }));
     hits.set(hit.id, hit);
   }
   for (const record of sharedReleases) {
@@ -405,12 +427,12 @@ const RELEASE_STYLE_CAP = 3;
 const RELEASE_CREDIT_CAP = 3;
 const RELEASE_YEAR_WINDOW = 3;
 
-async function similarReleases(id: number, seedName: string): Promise<Hit[]> {
+async function similarReleases(id: number, seedName: string, excludedLabelIds: number[] = [], excludedArtistIds: number[] = []): Promise<Hit[]> {
   const [seed, byLabel, byArtist, byCredit] = await Promise.all([
     releaseFacts(id),
     run(
       `MATCH (seed:Release {discogsId: $id})<-[:ISSUED]-(l:Label)
-       WHERE coalesce(l.denied, false) = false
+       WHERE coalesce(l.denied, false) = false AND NOT l.discogsId IN $excludedLabelIds
        MATCH (l)-[:ISSUED]->(other:Release)
        WHERE other <> seed
        WITH other, collect(DISTINCT {id: l.discogsId, name: l.name, weight: 1}) AS labels
@@ -420,11 +442,11 @@ async function similarReleases(id: number, seedName: string): Promise<Hit[]> {
        RETURN other.discogsId AS id, other.title AS name, other.thumbUrl AS thumbUrl,
               other.year AS year, other.country AS country, other.genres AS genres, other.styles AS styles,
               labels, score`,
-      { id },
+      { id, excludedLabelIds },
     ),
     run(
       `MATCH (seed:Release {discogsId: $id})<-[:PRIMARY_ON]-(a:Artist)
-       WHERE coalesce(a.bridge, false) = false
+       WHERE coalesce(a.bridge, false) = false AND NOT a.discogsId IN $excludedArtistIds
        MATCH (a)-[:PRIMARY_ON]->(other:Release)
        WHERE other <> seed
        WITH other, collect(DISTINCT {id: a.discogsId, name: a.name, weight: 1}) AS artists
@@ -434,12 +456,12 @@ async function similarReleases(id: number, seedName: string): Promise<Hit[]> {
        RETURN other.discogsId AS id, other.title AS name, other.thumbUrl AS thumbUrl,
               other.year AS year, other.country AS country, other.genres AS genres, other.styles AS styles,
               artists, score`,
-      { id },
+      { id, excludedArtistIds },
     ),
     // Degree weight only decides which credit-neighbors fit in the window. Points are the capped artist count.
     run(
       `MATCH (seed:Release {discogsId: $id})<-[:APPEARS_ON|REMIXED]-(a:Artist)
-       WHERE coalesce(a.bridge, false) = false AND NOT (a)-[:PRIMARY_ON]->(seed)
+       WHERE coalesce(a.bridge, false) = false AND NOT a.discogsId IN $excludedArtistIds AND NOT (a)-[:PRIMARY_ON]->(seed)
        WITH seed, a, 1.0 / log(2.0 + toFloat(coalesce(a.releaseCount, 0))) AS weight
        MATCH (a)-[:APPEARS_ON|PRIMARY_ON|REMIXED]->(other:Release)
        WHERE other <> seed
@@ -453,7 +475,7 @@ async function similarReleases(id: number, seedName: string): Promise<Hit[]> {
        RETURN other.discogsId AS id, other.title AS name, other.thumbUrl AS thumbUrl,
               other.year AS year, other.country AS country, other.genres AS genres, other.styles AS styles,
               artists`,
-      { id },
+      { id, excludedArtistIds },
     ),
   ]);
 
@@ -465,7 +487,7 @@ async function similarReleases(id: number, seedName: string): Promise<Hit[]> {
       sameLabels: labels.map((label) => label.name),
       score: releaseScore({ labels: labels.length }),
     });
-    hit.bridges = labels.map((label) => ({ type: "label", id: label.id, name: label.name }));
+    hit.bridges = labels.map((label) => ({ type: "label", id: label.id, name: label.name, weight: label.weight || 2 }));
     rememberRelease(hits, hit);
   }
   for (const record of byArtist) {
@@ -475,7 +497,7 @@ async function similarReleases(id: number, seedName: string): Promise<Hit[]> {
       sameArtists: artists.map((artist) => artist.name),
       score: releaseScore({ primaryArtists: artists.length }),
     });
-    hit.bridges = artists.map((artist) => ({ type: "artist" as const, id: artist.id, name: artist.name }));
+    hit.bridges = artists.map((artist) => ({ type: "artist" as const, id: artist.id, name: artist.name, weight: artist.weight || 4 }));
     rememberRelease(hits, hit);
   }
   for (const record of byCredit) {
@@ -486,6 +508,7 @@ async function similarReleases(id: number, seedName: string): Promise<Hit[]> {
       sameArtists: artists.map((artist) => artist.name),
       score: releaseScore({ creditPoints: Math.min(artists.length, RELEASE_CREDIT_CAP) }),
     });
+    hit.bridges = artists.map((artist) => ({ type: "artist" as const, id: artist.id, name: artist.name, weight: artist.weight || 1 }));
     rememberRelease(hits, hit);
   }
   for (const hit of hits.values()) applyReleaseAffinity(hit, seed);
@@ -571,6 +594,273 @@ function mergeNames(current: string[] | undefined, extra: string[] | undefined):
     names.push(name);
   }
   return names;
+}
+
+/** A seed of another type contributes a role-weighted catalog tie, not a second similarity. */
+async function catalogToward(seed: Seed, seedName: string, target: EntityType): Promise<Hit[]> {
+  if (seed.type === "label" && target === "artist") return artistsTiedToLabel(seed.id, seedName);
+  if (seed.type === "artist" && target === "label") return labelsTiedToArtist(seed.id, seedName);
+  if (seed.type === "artist" && target === "release") return releasesTiedToArtist(seed.id, seedName);
+  if (seed.type === "label" && target === "release") return releasesTiedToLabel(seed.id, seedName);
+  if (seed.type === "release" && target === "artist") return artistRolesOnRelease(seed.id, seedName);
+  if (seed.type === "release" && target === "label") return labelRolesOnRelease(seed.id, seedName);
+  return [];
+}
+
+async function artistsTiedToLabel(id: number, seedName: string): Promise<Hit[]> {
+  const records = await run(
+    `MATCH (l:Label {discogsId: $id})-[:ISSUED]->(r:Release)<-[c:PRIMARY_ON|APPEARS_ON|REMIXED]-(a:Artist)
+     WHERE coalesce(a.bridge, false) = false
+     WITH a, r, max(CASE WHEN c:PRIMARY_ON THEN 2 WHEN c:APPEARS_ON THEN 1 ELSE 0 END) AS rank
+     WITH a,
+          count(CASE WHEN rank = 2 THEN r END) AS primary,
+          count(CASE WHEN rank = 1 THEN r END) AS appearances,
+          count(CASE WHEN rank = 0 THEN r END) AS remixes
+     WITH a, primary, appearances, remixes, primary + appearances * 0.5 + remixes * 0.25 AS raw
+     WHERE raw > 0
+     ORDER BY raw DESC
+     LIMIT 80
+     RETURN a.discogsId AS id, a.name AS name, a.thumbUrl AS thumbUrl, primary, appearances, remixes`,
+    { id },
+  );
+  return records.map((record) => tieHit("artist", record, seedName));
+}
+
+async function labelsTiedToArtist(id: number, seedName: string): Promise<Hit[]> {
+  const records = await run(
+    `MATCH (seed:Artist {discogsId: $id})-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)<-[:ISSUED]-(l:Label)
+     WHERE coalesce(l.denied, false) = false
+     WITH l, r, max(CASE WHEN c:PRIMARY_ON THEN 2 WHEN c:APPEARS_ON THEN 1 ELSE 0 END) AS rank
+     WITH l,
+          count(CASE WHEN rank = 2 THEN r END) AS primary,
+          count(CASE WHEN rank = 1 THEN r END) AS appearances,
+          count(CASE WHEN rank = 0 THEN r END) AS remixes
+     WITH l, primary, appearances, remixes, primary + appearances * 0.5 + remixes * 0.25 AS raw
+     WHERE raw > 0
+     ORDER BY raw DESC
+     LIMIT 80
+     RETURN l.discogsId AS id, l.name AS name, l.thumbUrl AS thumbUrl, primary, appearances, remixes`,
+    { id },
+  );
+  return records.map((record) => tieHit("label", record, seedName));
+}
+
+function tieHit(type: EntityType, record: NeoRecord, seedName: string): Hit {
+  const primary = num(record, "primary");
+  const appearances = num(record, "appearances");
+  const remixes = num(record, "remixes");
+  return baseHit(type, record, catalogScore(primary, appearances, remixes), {
+    seedName,
+    direct: releaseSpan(primary + appearances + remixes, null, null, type === "artist"),
+    score: { kind: "tie", primary, appearances, remixes },
+  });
+}
+
+async function releasesTiedToArtist(id: number, seedName: string): Promise<Hit[]> {
+  const records = await run(
+    `MATCH (seed:Artist {discogsId: $id})-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)
+     WITH r, max(CASE WHEN c:PRIMARY_ON THEN 2 WHEN c:APPEARS_ON THEN 1 ELSE 0 END) AS rank
+     RETURN r.discogsId AS id, r.title AS name, r.thumbUrl AS thumbUrl,
+            r.year AS year, r.country AS country, r.genres AS genres, r.styles AS styles,
+            rank
+     ORDER BY rank DESC, coalesce(r.year, 0) DESC, r.discogsId
+     LIMIT 200`,
+    { id },
+  );
+  return records.map((record) => roleReleaseHit(record, seedName, rankRole(num(record, "rank")), false));
+}
+
+async function releasesTiedToLabel(id: number, seedName: string): Promise<Hit[]> {
+  const records = await run(
+    `MATCH (l:Label {discogsId: $id})-[:ISSUED]->(r:Release)
+     RETURN r.discogsId AS id, r.title AS name, r.thumbUrl AS thumbUrl,
+            r.year AS year, r.country AS country, r.genres AS genres, r.styles AS styles
+     ORDER BY coalesce(r.year, 0) DESC, r.discogsId
+     LIMIT 200`,
+    { id },
+  );
+  return records.map((record) => roleReleaseHit(record, seedName, "issued", true));
+}
+
+async function artistRolesOnRelease(id: number, seedName: string): Promise<Hit[]> {
+  const records = await run(
+    `MATCH (a:Artist)-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release {discogsId: $id})
+     WHERE coalesce(a.bridge, false) = false
+     WITH a, max(CASE WHEN c:PRIMARY_ON THEN 2 WHEN c:APPEARS_ON THEN 1 ELSE 0 END) AS rank
+     RETURN a.discogsId AS id, a.name AS name, a.thumbUrl AS thumbUrl, rank`,
+    { id },
+  );
+  return records.map((record) => {
+    const role = rankRole(num(record, "rank"));
+    return baseHit("artist", record, releaseTieScore(role), {
+      seedName,
+      direct: creditSentence(role === "primary" ? ["Primary"] : role === "remix" ? ["Remix"] : ["Appears"], role === "appearance"),
+      score: { kind: "role", role },
+    });
+  });
+}
+
+async function labelRolesOnRelease(id: number, seedName: string): Promise<Hit[]> {
+  const records = await run(
+    `MATCH (l:Label)-[edge:ISSUED]->(r:Release {discogsId: $id})
+     RETURN l.discogsId AS id, l.name AS name, l.thumbUrl AS thumbUrl, edge.catno AS catno, r.year AS year`,
+    { id },
+  );
+  return records.map((record) =>
+    baseHit("label", record, releaseTieScore("issued"), {
+      seedName,
+      direct: catalogLine(asString(record.get("catno")), numOrNull(record, "year")),
+      score: { kind: "role", role: "issued" },
+    }),
+  );
+}
+
+function roleReleaseHit(record: NeoRecord, seedName: string, role: TieRole, fromLabel: boolean): Hit {
+  const year = numOrNull(record, "year");
+  const hit = baseHit("release", record, releaseTieScore(role), {
+    seedName,
+    direct: fromLabel ? catalogLine(null, year) : creditSentence(role === "primary" ? ["Primary"] : role === "remix" ? ["Remix"] : ["Appears"], role === "appearance"),
+    score: { kind: "role", role },
+  });
+  hit.year = year;
+  hit.country = asString(record.get("country"));
+  hit.genres = asStrings(record.get("genres"));
+  hit.styles = asStrings(record.get("styles"));
+  return hit;
+}
+
+function rankRole(rank: number): TieRole {
+  if (rank >= 2) return "primary";
+  if (rank === 1) return "appearance";
+  return "remix";
+}
+
+type ConnectionRelease = {
+  id: number;
+  name: string;
+  year: number | null;
+  country: string | null;
+  genres: string[];
+  styles: string[];
+  thumbUrl: string | null;
+  ties: { seedKey: string; role: TieRole }[];
+  inputs: ReasonInput[];
+};
+
+/** Releases tied to two or more seeds, queried on their own so a long catalog cannot hide them. */
+async function sharedConnectionReleases(seeds: Seed[], excluded: Set<string>): Promise<RelatedRow[]> {
+  const artists = seeds.filter((seed) => seed.type === "artist");
+  const labels = seeds.filter((seed) => seed.type === "label");
+  if (artists.length + labels.length < 2) return [];
+  const names = new Map<string, string>();
+  await Promise.all(seeds.map(async (seed) => names.set(`${seed.type}:${seed.id}`, await lookupName(seed))));
+  const found = new Map<number, ConnectionRelease>();
+  const remember = (record: NeoRecord, ties: { seedKey: string; role: TieRole }[]) => {
+    const id = num(record, "id");
+    if (excluded.has(`release:${id}`)) return;
+    const current = found.get(id) ?? {
+      id,
+      name: String(record.get("name")),
+      year: numOrNull(record, "year"),
+      country: asString(record.get("country")),
+      genres: asStrings(record.get("genres")),
+      styles: asStrings(record.get("styles")),
+      thumbUrl: asString(record.get("thumbUrl")),
+      ties: [],
+      inputs: [],
+    };
+    for (const tie of ties) {
+      if (current.ties.some((have) => have.seedKey === tie.seedKey)) continue;
+      current.ties.push(tie);
+      const seedName = names.get(tie.seedKey) ?? tie.seedKey;
+      current.inputs.push({
+        seedName,
+        direct:
+          tie.role === "issued"
+            ? catalogLine(null, current.year)
+            : creditSentence(tie.role === "primary" ? ["Primary"] : tie.role === "remix" ? ["Remix"] : ["Appears"], tie.role === "appearance"),
+      });
+    }
+    found.set(id, current);
+  };
+
+  if (artists.length > 0) {
+    const records = await run(
+      `UNWIND $artistIds AS id
+       MATCH (a:Artist {discogsId: id})-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)
+       WITH r, id, collect(DISTINCT CASE WHEN c:PRIMARY_ON THEN 'primary' WHEN c:APPEARS_ON THEN 'appearance' ELSE 'remix' END) AS roles
+       WITH r, collect({
+         id: id,
+         role: CASE WHEN 'primary' IN roles THEN 'primary' WHEN 'appearance' IN roles THEN 'appearance' ELSE 'remix' END
+       }) AS artistTies
+       OPTIONAL MATCH (l:Label)-[:ISSUED]->(r)
+       WHERE l.discogsId IN $labelIds
+       WITH r, artistTies, [x IN collect(DISTINCT l.discogsId) WHERE x IS NOT NULL] AS labelHits
+       WHERE size(artistTies) + size(labelHits) >= 2
+       RETURN r.discogsId AS id, r.title AS name, r.year AS year, r.thumbUrl AS thumbUrl,
+              r.country AS country, r.genres AS genres, r.styles AS styles,
+              artistTies, labelHits`,
+      { artistIds: artists.map((seed) => seed.id), labelIds: labels.map((seed) => seed.id) },
+    );
+    for (const record of records) {
+      const artistTies = roleTies(record.get("artistTies"), "artist");
+      const labelHits = asIdList(record.get("labelHits")).map((id) => ({ seedKey: `label:${id}`, role: "issued" as const }));
+      remember(record, [...artistTies, ...labelHits]);
+    }
+  }
+  if (labels.length >= 2) {
+    const records = await run(
+      `UNWIND $labelIds AS id
+       MATCH (l:Label {discogsId: id})-[:ISSUED]->(r:Release)
+       WITH r, collect(DISTINCT id) AS labelHits
+       WHERE size(labelHits) >= 2
+       RETURN r.discogsId AS id, r.title AS name, r.year AS year, r.thumbUrl AS thumbUrl,
+              r.country AS country, r.genres AS genres, r.styles AS styles, labelHits`,
+      { labelIds: labels.map((seed) => seed.id) },
+    );
+    for (const record of records) {
+      remember(
+        record,
+        asIdList(record.get("labelHits")).map((id) => ({ seedKey: `label:${id}`, role: "issued" as const })),
+      );
+    }
+  }
+
+  const ranked = orderConnectionReleases([...found.values()].filter((release) => new Set(release.ties.map((tie) => tie.seedKey)).size >= 2));
+  return ranked.map((release) => {
+    const { reason, reasons, scoreNote } = formatReasons(release.inputs);
+    return {
+      type: "release" as const,
+      id: release.id,
+      name: release.name,
+      score: round(release.ties.reduce((total, tie) => total + releaseTieScore(tie.role), 0)),
+      reason,
+      reasons,
+      scoreNote,
+      thumbUrl: release.thumbUrl,
+      year: release.year,
+      country: release.country,
+      genres: release.genres,
+      styles: release.styles,
+    };
+  });
+}
+
+function roleTies(value: unknown, type: "artist" | "label"): { seedKey: string; role: TieRole }[] {
+  if (!Array.isArray(value)) return [];
+  const ties: { seedKey: string; role: TieRole }[] = [];
+  for (const item of value) {
+    const id = asNumber(item?.id);
+    const role = item?.role;
+    if (id == null || (role !== "primary" && role !== "appearance" && role !== "remix" && role !== "issued")) continue;
+    ties.push({ seedKey: `${type}:${id}`, role });
+  }
+  return ties;
+}
+
+function asIdList(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => asNumber(item)).filter((id): id is number => id != null);
 }
 
 async function artistsOnLabel(id: number, seedName: string, limit?: number): Promise<Hit[]> {
@@ -1058,17 +1348,33 @@ function releaseBridges(value: unknown): ReleaseBridge[] {
     id: asNumber(item.id) ?? 0,
     title: String(item.title ?? ""),
     remix: Boolean(item.remix),
+    year: asNumber(item.year),
+    labelIds: Array.isArray(item.labelIds)
+      ? item.labelIds.map((id: unknown) => asNumber(id)).filter((id: number | null): id is number => id != null && id > 0)
+      : [],
   }));
 }
 
-function uniqueBridges(bridges: { type: EntityType; id: number; name: string }[]) {
-  const seen = new Set<string>();
-  return bridges.filter((bridge) => {
+function uniqueBridges(bridges: DetailedRow["bridges"]): DetailedRow["bridges"] {
+  const seen = new Map<string, DetailedRow["bridges"][number]>();
+  for (const bridge of bridges) {
     const key = `${bridge.type}:${bridge.id}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+    const weight = bridge.weight ?? 0;
+    const current = seen.get(key);
+    if (!current || weight > current.weight) seen.set(key, { ...bridge, weight });
+  }
+  return [...seen.values()];
+}
+
+function uniqueReleases(releases: ReleaseBridge[]): ReleaseBridge[] {
+  const seen = new Set<number>();
+  const out: ReleaseBridge[] = [];
+  for (const release of releases) {
+    if (seen.has(release.id)) continue;
+    seen.add(release.id);
+    out.push(release);
+  }
+  return out;
 }
 
 function num(record: NeoRecord, key: string): number {

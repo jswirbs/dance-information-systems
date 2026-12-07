@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../../shared/constants";
+import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP, RELATED_LIST_LIMIT } from "../../shared/constants";
 import type { AboutMention, EntityDetail, EntityType, GraphPayload, PathPayload, RelatedRow, SearchHit, Seed } from "../../shared/types";
 import { ApiError, api } from "./api";
 import { EMPTY_GROWTH, cachedDetail, exploreCache, pathCache, storeDetail, type GraphGrowth } from "./cache";
 import { ExplorePanel } from "./ExplorePanel";
 import { GraphView } from "./GraphView";
-import { hrefFor, refKey, sameNav, type NavState } from "./nav";
+import { hrefFor, refKey, sameNav, seedTypes, type NavState } from "./nav";
 import { PathPanel, pathProblemTitle } from "./PathPanel";
 import { usePref } from "./prefs";
 import { SearchSuggest } from "./SearchSuggest";
@@ -45,8 +45,8 @@ function parseNodeCap(raw: string): number | null {
   return value;
 }
 
-function exploreCacheKey(seeds: SearchHit[], view: string, cap: number): string {
-  return `${view}|${cap}|${seeds.map((seed) => refKey(seed)).join(",")}`;
+function exploreCacheKey(seeds: SearchHit[], view: string, cap: number, related: string): string {
+  return `${view}|${related}|${cap}|${seeds.map((seed) => refKey(seed)).join(",")}`;
 }
 
 function pathCacheKey(a: SearchHit, b: SearchHit, kind: string, seed: number): string {
@@ -113,7 +113,8 @@ export function App() {
   const [pathError, setPathError] = useState<string | null>(null);
   const [pathLoading, setPathLoading] = useState(false);
 
-  const exploreKey = exploreCacheKey(seeds, exploreMode, graphCap);
+  const relatedTarget = exploreMode === "related" ? (nav.explore.related ?? seeds[0]?.type ?? "") : "";
+  const exploreKey = exploreCacheKey(seeds, exploreMode, graphCap, relatedTarget);
   const exploreKeyRef = useRef(exploreKey);
   exploreKeyRef.current = exploreKey;
   const pathKey =
@@ -244,7 +245,8 @@ export function App() {
       return;
     }
     const body: Seed[] = seeds.map(({ type, id }) => ({ type, id }));
-    const listLimit = exploreMode === "connections" ? graphCap : 25;
+    const listLimit = exploreMode === "connections" ? graphCap : RELATED_LIST_LIMIT;
+    const target = exploreMode === "related" ? (seeds[0] ? (nav.explore.related ?? seeds[0].type) : undefined) : undefined;
     const cached = exploreCache.get(exploreKey);
     if (cached) {
       setRows(cached.rows);
@@ -260,7 +262,7 @@ export function App() {
     setRows([]);
     setGraph(null);
     setGrowth(EMPTY_GROWTH);
-    Promise.all([api.related(body, exploreMode, listLimit), api.graph(body, exploreMode, graphCap)])
+    Promise.all([api.related(body, exploreMode, listLimit, target), api.graph(body, exploreMode, graphCap, target)])
       .then(([nextRows, nextGraph]) => {
         if (cancelled) return;
         const entry = { rows: nextRows, graph: nextGraph, growth: { extra: { nodes: [], links: [] }, exhausted: new Set<string>() } };
@@ -408,7 +410,7 @@ export function App() {
     go({
       ...nav,
       mode: "explore",
-      explore: { ...nav.explore, seeds: [hit], open: { type: hit.type, id: hit.id } },
+      explore: { ...nav.explore, seeds: [hit], open: { type: hit.type, id: hit.id }, related: null },
     });
   }
 
@@ -477,17 +479,19 @@ export function App() {
         ...nav.explore,
         seeds: same ? seeds : [hit],
         open: { type: hit.type, id: hit.id },
+        related: same ? nav.explore.related : null,
       },
     });
   }
 
   function removeSeed(hit: SearchHit) {
+    const nextSeeds = seeds.filter((seed) => !(seed.type === hit.type && seed.id === hit.id));
+    const types = seedTypes(nextSeeds);
+    const current = nav.explore.related;
+    const related = current && types.includes(current) && current !== types[0] ? current : null;
     go({
       ...nav,
-      explore: {
-        ...nav.explore,
-        seeds: seeds.filter((seed) => !(seed.type === hit.type && seed.id === hit.id)),
-      },
+      explore: { ...nav.explore, seeds: nextSeeds, related },
     });
   }
 
@@ -598,7 +602,21 @@ export function App() {
               error={exploreError}
               loading={exploreLoading}
               onRemoveSeed={removeSeed}
+              relatedType={nav.explore.related ?? seeds[0]?.type ?? null}
               onMode={(view) => go({ ...nav, explore: { ...nav.explore, view } }, { replace: true })}
+              onRelated={(type) =>
+                go(
+                  {
+                    ...nav,
+                    explore: {
+                      ...nav.explore,
+                      view: "related",
+                      related: type === seeds[0]?.type ? null : type,
+                    },
+                  },
+                  { replace: true },
+                )
+              }
               onOpen={openDetail}
               onHighlight={setListHoverId}
             />
@@ -654,7 +672,7 @@ export function App() {
                 addSeed(nodeHit(node));
               }}
               onReplaceSeed={(node) => replaceSeed(nodeHit(node))}
-              relatedType={seeds.every((seed) => seed.type === seeds[0]?.type) ? seeds[0]?.type : undefined}
+              relatedType={exploreMode === "related" ? (nav.explore.related ?? seeds[0]?.type) : undefined}
               exploreMode={exploreMode}
               loading={exploreLoading}
               emptyMessage="Add a seed to draw the neighborhood."

@@ -1,18 +1,25 @@
 import { asNumber, asString, withSession } from "../shared/db.js";
 import { keepSeedComponent } from "../shared/connected.js";
-import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../shared/constants.js";
+import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP, RELATED_LIST_LIMIT } from "../shared/constants.js";
 import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload, Seed } from "../shared/types.js";
 import { neoLabel } from "./cypher.js";
-import { packConnections, seedFullyPacked, splitShares, type BridgedPiece, type CatalogPiece, type SeedCatalog } from "./packGraph.js";
-import { relatedDetailed, resolveSeed, uniqueSeeds } from "./queries.js";
+import { packConnections, seedFullyPacked, type BridgedPiece, type CatalogPiece, type SeedCatalog } from "./packGraph.js";
+import { relatedDetailed, resolveSeed, uniqueSeeds, type DetailedRow } from "./queries.js";
+import { bridgeReleases, CATALOG_CAP, newest, strongest } from "./rank.js";
 
-/** Connections draws the one-hop catalog. Related unions one same-type neighborhood per seed. */
-export async function graphFor(seeds: Seed[], mode: ExploreMode, nodeCap = DEFAULT_NODE_CAP): Promise<GraphPayload> {
+/** Connections draws the one-hop catalog. Related draws one neighborhood for the selected target. */
+export async function graphFor(
+  seeds: Seed[],
+  mode: ExploreMode,
+  nodeCap = DEFAULT_NODE_CAP,
+  target?: EntityType,
+): Promise<GraphPayload> {
   const cap = Math.min(MAX_NODE_CAP, Math.max(MIN_NODE_CAP, Math.round(nodeCap)));
   seeds = uniqueSeeds(await Promise.all(seeds.map(resolveSeed)));
   if (seeds.length === 0) return { nodes: [], links: [] };
   if (mode !== "connections") {
-    const payload = await relatedGraph(seeds, cap);
+    const chosen = target && seeds.some((seed) => seed.type === target) ? target : seeds[0]!.type;
+    const payload = await relatedGraph(seeds, chosen, cap);
     return keepSeedComponent(payload.nodes, payload.links);
   }
   const { payload, catalogs } = await connectionsGraph(seeds, cap);
@@ -32,19 +39,9 @@ async function connectionsGraph(seeds: Seed[], cap: number): Promise<{ payload: 
   return { payload: { nodes: [...nodes.values()], links }, catalogs };
 }
 
-async function relatedGraph(seeds: Seed[], cap: number): Promise<GraphPayload> {
-  const shares = splitShares(cap, seeds.length);
-  const parts = await Promise.all(seeds.map((seed, index) => neighborhood([seed], seed.type, shares[index])));
-  const { nodes, links } = unionGraphs(parts);
-  await linkAmong(nodes, links);
-  return { nodes: [...nodes.values()], links };
-}
-
-/** One seed's related neighborhood, the way a single related query draws it today. `cap` counts the seed. */
-async function neighborhood(seeds: Seed[], target: EntityType, cap: number): Promise<GraphPayload> {
-  const rows = await relatedDetailed(seeds, target, 12);
+async function relatedGraph(seeds: Seed[], target: EntityType, cap: number): Promise<GraphPayload> {
+  const rows = await relatedDetailed(seeds, target, RELATED_LIST_LIMIT);
   const nodes = new Map<string, GraphNode>();
-
   const add = (type: EntityType, id: number, name: string, seed: boolean, year: number | null = null): string | null => {
     const key = `${type}:${id}`;
     const existing = nodes.get(key);
@@ -63,9 +60,6 @@ async function neighborhood(seeds: Seed[], target: EntityType, cap: number): Pro
     add(seed.type, seed.id, card.name, true, card.year);
   }
   for (const row of rows) add(row.type, row.id, row.name, false, row.year);
-  for (const row of rows) {
-    for (const bridge of row.bridges) add(bridge.type, bridge.id, bridge.name, false);
-  }
 
   const links: GraphLink[] = [];
   const seen = new Set<string>();
@@ -79,93 +73,199 @@ async function neighborhood(seeds: Seed[], target: EntityType, cap: number): Pro
     const targetId = `${row.type}:${row.id}`;
     if (!nodes.has(targetId)) continue;
     for (const partial of row.partials) {
+      if (!partial.similar || partial.score <= 0) continue;
       const source = `${partial.seed.type}:${partial.seed.id}`;
-      if (!nodes.has(source) || partial.score <= 0) continue;
+      if (!nodes.has(source)) continue;
       pushLink({ source, target: targetId, kind: "SIMILAR", score: roundScore(partial.score) });
     }
   }
 
-  await addStructuralLinks(nodes, links, cap, seeds.filter((seed) => seed.type === "release").map((seed) => seed.id));
+  await explainRelated(nodes, rows, seeds, target, cap);
+  await linkAmong(nodes, links);
   return { nodes: [...nodes.values()], links };
 }
 
-async function addStructuralLinks(
+const BRIDGE_LIMIT = 3;
+
+type ReleaseSide = { artistId: number; labelId: number; limit: number };
+type FoundRelease = { id: number; title: string; year: number | null; rank: number; labelIds: number[] };
+type ArtistBridge = { artistId: number; labelId: number; seedLabelIds: number[] };
+
+/** Catalog ties draw up to four releases. A shared artist or label draws both ends of the bridge. */
+async function explainRelated(
   nodes: Map<string, GraphNode>,
-  links: GraphLink[],
+  rows: DetailedRow[],
+  seeds: Seed[],
+  target: EntityType,
   cap: number,
-  seedReleaseIds: number[],
 ): Promise<void> {
-  const seen = new Set(links.map((link) => `${link.kind}|${link.source}|${link.target}`));
-  const pushLink = (link: GraphLink) => {
-    const key = `${link.kind}|${link.source}|${link.target}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    links.push(link);
+  const seedLabelIds = seeds.filter((seed) => seed.type === "label").map((seed) => seed.id);
+  const seedArtistIds = seeds.filter((seed) => seed.type === "artist").map((seed) => seed.id);
+  const sides = new Map<string, ReleaseSide>();
+  const bridges: ArtistBridge[] = [];
+  const bareReleases: { releaseId: number; labelId: number | null }[] = [];
+  const remember = (side: ReleaseSide) => {
+    const key = `${side.artistId}:${side.labelId}`;
+    const current = sides.get(key);
+    if (!current || side.limit > current.limit) sides.set(key, side);
   };
-  const ids = (type: EntityType) =>
-    [...nodes.values()].filter((node) => node.entityType === type).map((node) => node.discogsId);
 
-  const artistIds = ids("artist");
-  const labelIds = ids("label");
-
-  await withSession(async (session) => {
-    if (artistIds.length > 0 && labelIds.length > 0) {
-      const paths = await session.run(
-        `MATCH (shown:Artist)-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)<-[:ISSUED]-(l:Label)
-         WHERE shown.discogsId IN $artistIds AND l.discogsId IN $labelIds
-         WITH shown, l, r, collect(DISTINCT type(c)) AS credits
-         ORDER BY CASE WHEN r.discogsId IN $seedReleaseIds THEN 1 ELSE 0 END DESC, coalesce(r.year, 0) DESC
-         UNWIND credits AS credit
-         RETURN shown.discogsId AS artistId, r.discogsId AS releaseId, r.title AS title, r.year AS year,
-                l.discogsId AS labelId, credit
-         LIMIT ${Math.max(80, cap * 2)}`,
-        { artistIds, labelIds, seedReleaseIds },
+  for (const row of rows) {
+    if (!nodes.has(`${row.type}:${row.id}`)) continue;
+    if (target === "artist" && row.type === "artist") {
+      const labels = strongest(
+        row.bridges.filter((bridge) => bridge.type === "label"),
+        BRIDGE_LIMIT,
       );
-      for (const record of paths.records) {
-        const artist = nodeKey(nodes, "artist", asNumber(record.get("artistId")));
-        const label = nodeKey(nodes, "label", asNumber(record.get("labelId")));
-        const release = addIfRoom(
-          nodes,
-          cap,
-          "release",
-          asNumber(record.get("releaseId")),
-          asString(record.get("title")),
-          asNumber(record.get("year")),
-        );
-        const credit = String(record.get("credit"));
-        if (release && label) pushLink({ source: label, target: release, kind: "ISSUED" });
-        if (release && artist && isCredit(credit)) pushLink({ source: artist, target: release, kind: credit });
+      if (labels.length > 0) {
+        for (const label of labels) {
+          if (!addIfRoom(nodes, cap, "label", label.id, label.name)) continue;
+          const shared = row.sharedReleases.filter((release) => (release.labelIds ?? []).includes(label.id));
+          const pick = newest(shared.map((release) => ({ ...release, year: release.year ?? null })));
+          if (pick) {
+            addIfRoom(nodes, cap, "release", pick.id, pick.title, pick.year ?? null);
+          } else {
+            remember({ artistId: row.id, labelId: label.id, limit: 1 });
+            for (const artistId of seedArtistIds) {
+              if (artistId !== row.id) remember({ artistId, labelId: label.id, limit: 1 });
+            }
+          }
+        }
+      } else {
+        const shared = [...row.sharedReleases]
+          .sort((a, b) => (b.year ?? -1) - (a.year ?? -1) || a.id - b.id)
+          .slice(0, BRIDGE_LIMIT);
+        for (const release of shared) {
+          if (!addIfRoom(nodes, cap, "release", release.id, release.title, release.year ?? null)) continue;
+          const labelId = release.labelIds?.find((id) => id > 0) ?? null;
+          bareReleases.push({ releaseId: release.id, labelId });
+        }
+      }
+      for (const partial of row.partials) {
+        if (partial.similar || partial.seed.type !== "label") continue;
+        if (!nodes.has(`label:${partial.seed.id}`)) continue;
+        remember({ artistId: row.id, labelId: partial.seed.id, limit: CATALOG_CAP });
+      }
+    } else if (target === "label" && row.type === "label") {
+      const artists = strongest(
+        row.bridges.filter((bridge) => bridge.type === "artist"),
+        BRIDGE_LIMIT,
+      );
+      for (const artist of artists) {
+        if (!addIfRoom(nodes, cap, "artist", artist.id, artist.name)) continue;
+        bridges.push({ artistId: artist.id, labelId: row.id, seedLabelIds });
+        remember({ artistId: artist.id, labelId: row.id, limit: 1 });
+        for (const labelId of seedLabelIds) remember({ artistId: artist.id, labelId, limit: 1 });
+      }
+      for (const partial of row.partials) {
+        if (partial.similar || partial.seed.type !== "artist") continue;
+        if (!nodes.has(`artist:${partial.seed.id}`)) continue;
+        remember({ artistId: partial.seed.id, labelId: row.id, limit: CATALOG_CAP });
+      }
+    } else if (target === "release" && row.type === "release") {
+      for (const bridge of strongest(row.bridges, BRIDGE_LIMIT)) {
+        addIfRoom(nodes, cap, bridge.type, bridge.id, bridge.name);
       }
     }
+  }
 
-    if (artistIds.length > 0) {
-      const people = await session.run(
-        `MATCH (a:Artist)-[rel:ALIAS_OF|MEMBER_OF]->(b:Artist)
-         WHERE a.discogsId IN $artistIds AND b.discogsId IN $artistIds
-         RETURN a.discogsId AS fromId, b.discogsId AS toId, type(rel) AS kind`,
-        { artistIds },
-      );
-      for (const record of people.records) {
-        const source = nodeKey(nodes, "artist", asNumber(record.get("fromId")));
-        const target = nodeKey(nodes, "artist", asNumber(record.get("toId")));
-        const kind = String(record.get("kind"));
-        if (source && target && (kind === "ALIAS_OF" || kind === "MEMBER_OF")) pushLink({ source, target, kind });
-      }
+  const found = await releasesForSides([...sides.values()]);
+  const take = (artistId: number, labelId: number, limit: number) =>
+    (found.get(`${artistId}:${labelId}`) ?? []).slice(0, limit);
+  const drawnByBridge = new Set<string>();
+  for (const bridge of bridges) {
+    const related = take(bridge.artistId, bridge.labelId, 1)[0] ?? null;
+    const onSeed = new Map<number, FoundRelease>();
+    for (const labelId of bridge.seedLabelIds) {
+      const pick = take(bridge.artistId, labelId, 1)[0];
+      if (pick) onSeed.set(labelId, pick);
     }
+    for (const pick of bridgeReleases(related, onSeed, bridge.seedLabelIds)) {
+      addIfRoom(nodes, cap, "release", pick.id, pick.title, pick.year);
+    }
+    drawnByBridge.add(`${bridge.artistId}:${bridge.labelId}`);
+    for (const labelId of bridge.seedLabelIds) drawnByBridge.add(`${bridge.artistId}:${labelId}`);
+  }
+  for (const side of sides.values()) {
+    if (side.limit <= 1 && drawnByBridge.has(`${side.artistId}:${side.labelId}`)) continue;
+    for (const pick of take(side.artistId, side.labelId, side.limit)) {
+      addIfRoom(nodes, cap, "release", pick.id, pick.title, pick.year);
+    }
+  }
+  if (bareReleases.length > 0) {
+    const labels = await issuingLabels(bareReleases);
+    for (const label of labels) addIfRoom(nodes, cap, "label", label.id, label.name);
+  }
+}
 
-    if (labelIds.length > 0) {
-      const family = await session.run(
-        `MATCH (child:Label)-[:SUBLABEL_OF]->(parent:Label)
-         WHERE child.discogsId IN $labelIds AND parent.discogsId IN $labelIds
-         RETURN child.discogsId AS childId, parent.discogsId AS parentId`,
-        { labelIds },
-      );
-      for (const record of family.records) {
-        const source = nodeKey(nodes, "label", asNumber(record.get("childId")));
-        const target = nodeKey(nodes, "label", asNumber(record.get("parentId")));
-        if (source && target) pushLink({ source, target, kind: "SUBLABEL_OF" });
-      }
+async function releasesForSides(sides: ReleaseSide[]): Promise<Map<string, FoundRelease[]>> {
+  const found = new Map<string, FoundRelease[]>();
+  if (sides.length === 0) return found;
+  return withSession(async (session) => {
+    const result = await session.run(
+      `UNWIND $sides AS side
+       CALL {
+         WITH side
+         MATCH (a:Artist {discogsId: side.artistId})-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)<-[:ISSUED]-(l:Label {discogsId: side.labelId})
+         WITH r, max(CASE WHEN c:PRIMARY_ON THEN 2 WHEN c:APPEARS_ON THEN 1 ELSE 0 END) AS rank
+         ORDER BY rank DESC, coalesce(r.year, 0) DESC, r.discogsId
+         LIMIT ${CATALOG_CAP}
+         OPTIONAL MATCH (issuing:Label)-[:ISSUED]->(r)
+         WHERE coalesce(issuing.denied, false) = false
+         WITH r, rank, collect(DISTINCT issuing.discogsId) AS labelIds
+         RETURN r.discogsId AS id, r.title AS title, r.year AS year, rank, labelIds
+       }
+       RETURN side.artistId AS artistId, side.labelId AS labelId, id, title, year, rank, labelIds`,
+      { sides },
+    );
+    for (const record of result.records) {
+      const artistId = asNumber(record.get("artistId"));
+      const labelId = asNumber(record.get("labelId"));
+      const id = asNumber(record.get("id"));
+      if (artistId == null || labelId == null || id == null) continue;
+      const key = `${artistId}:${labelId}`;
+      const list = found.get(key) ?? [];
+      list.push({
+        id,
+        title: asString(record.get("title")) ?? String(id),
+        year: asNumber(record.get("year")),
+        rank: asNumber(record.get("rank")) ?? 0,
+        labelIds: [...new Set([labelId, ...asIdList(record.get("labelIds"))])],
+      });
+      found.set(key, list);
     }
+    for (const list of found.values()) {
+      list.sort((a, b) => b.rank - a.rank || (b.year ?? -1) - (a.year ?? -1) || a.id - b.id);
+    }
+    return found;
+  });
+}
+
+function asIdList(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => asNumber(item)).filter((id): id is number => id != null && id > 0);
+}
+
+async function issuingLabels(releases: { releaseId: number; labelId: number | null }[]): Promise<{ id: number; name: string }[]> {
+  const prefer = new Map(releases.map((release) => [release.releaseId, release.labelId]));
+  return withSession(async (session) => {
+    const result = await session.run(
+      `MATCH (l:Label)-[:ISSUED]->(r:Release)
+       WHERE r.discogsId IN $releaseIds AND coalesce(l.denied, false) = false
+       RETURN r.discogsId AS releaseId, l.discogsId AS id, l.name AS name
+       ORDER BY l.name`,
+      { releaseIds: releases.map((release) => release.releaseId) },
+    );
+    const chosen = new Map<number, { id: number; name: string }>();
+    for (const record of result.records) {
+      const releaseId = asNumber(record.get("releaseId"));
+      const id = asNumber(record.get("id"));
+      if (releaseId == null || id == null) continue;
+      const current = chosen.get(releaseId);
+      const wanted = prefer.get(releaseId);
+      if (!current || id === wanted) chosen.set(releaseId, { id, name: asString(record.get("name")) ?? String(id) });
+    }
+    return [...chosen.values()];
   });
 }
 
@@ -193,30 +293,6 @@ function nodeKey(nodes: Map<string, GraphNode>, type: EntityType, id: number | n
   if (id == null) return null;
   const key = `${type}:${id}`;
   return nodes.has(key) ? key : null;
-}
-
-function unionGraphs(parts: GraphPayload[]): { nodes: Map<string, GraphNode>; links: GraphLink[] } {
-  const nodes = new Map<string, GraphNode>();
-  const links: GraphLink[] = [];
-  const seen = new Set<string>();
-  for (const part of parts) {
-    for (const node of part.nodes) {
-      const existing = nodes.get(node.id);
-      if (!existing) {
-        nodes.set(node.id, { ...node });
-        continue;
-      }
-      existing.seed = existing.seed || node.seed;
-      if (existing.year == null && node.year != null) existing.year = node.year;
-    }
-    for (const link of part.links) {
-      const key = `${link.kind}|${link.source}|${link.target}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      links.push(link);
-    }
-  }
-  return { nodes, links };
 }
 
 /** Catalog, alias, membership, and sublabel edges whose ends are both already plotted. */

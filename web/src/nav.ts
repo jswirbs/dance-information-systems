@@ -5,7 +5,7 @@ export type EntityRef = { type: EntityType; id: number };
 export type NavState = {
   v: 1;
   mode: "explore" | "path";
-  explore: { seeds: SearchHit[]; open: EntityRef | null; view: ExploreMode };
+  explore: { seeds: SearchHit[]; open: EntityRef | null; view: ExploreMode; related: EntityType | null };
   path: {
     a: SearchHit | null;
     b: SearchHit | null;
@@ -20,7 +20,27 @@ export type ExploreSearch = {
   seeds: string;
   view: ExploreMode;
   open: string;
+  related?: EntityType;
 };
+
+export function seedTypes(seeds: { type: EntityType }[]): EntityType[] {
+  const types: EntityType[] = [];
+  for (const seed of seeds) {
+    if (!types.includes(seed.type)) types.push(seed.type);
+  }
+  return types;
+}
+
+function asEntityType(value: unknown): EntityType | null {
+  return value === "artist" || value === "label" || value === "release" ? value : null;
+}
+
+/** A related target is written only when it is a present seed type other than the first. */
+function keptRelated(seeds: string, related: EntityType | null): EntityType | undefined {
+  const types = seedTypes(parseRefList(seeds));
+  if (!related || !types.includes(related) || related === types[0]) return undefined;
+  return related;
+}
 
 export type PathSearch = {
   a: string;
@@ -63,10 +83,13 @@ export function parseRefList(value: string): EntityRef[] {
 }
 
 export function validateExploreSearch(search: Record<string, unknown>): ExploreSearch {
+  const seeds = typeof search.seeds === "string" ? canonicalSeedList(search.seeds) : "";
+  const related = keptRelated(seeds, asEntityType(search.related));
   return {
-    seeds: typeof search.seeds === "string" ? canonicalSeedList(search.seeds) : "",
+    seeds,
     view: search.view === "related" ? "related" : "connections",
     open: typeof search.open === "string" ? canonicalRef(search.open) : "",
+    ...(related ? { related } : {}),
   };
 }
 
@@ -88,6 +111,12 @@ export function stringifySearch(search: Record<string, unknown>): string {
   const seeds = typeof search.seeds === "string" ? canonicalSeedList(search.seeds) : "";
   if (seeds) parts.push(`seeds=${seeds}`);
   if (search.view === "related") parts.push("view=related");
+  if (
+    search.view === "related" &&
+    (search.related === "artist" || search.related === "label" || search.related === "release")
+  ) {
+    parts.push(`related=${search.related}`);
+  }
   const open = typeof search.open === "string" ? canonicalRef(search.open) : "";
   if (open) parts.push(`open=${open}`);
   const a = typeof search.a === "string" ? canonicalRef(search.a) : "";
@@ -108,6 +137,8 @@ export function parseSearch(searchStr: string): Record<string, unknown> {
   const seeds = canonicalSeedList(params.get("seeds") ?? "");
   if (seeds) search.seeds = seeds;
   if (params.get("view") === "related") search.view = "related";
+  const related = asEntityType(params.get("related"));
+  if (related) search.related = related;
   const open = canonicalRef(params.get("open") ?? "");
   if (open) search.open = open;
   const a = canonicalRef(params.get("a") ?? "");
@@ -131,10 +162,13 @@ export function refKey(ref: { type: string; id: number } | null | undefined): st
 }
 
 export function exploreSearchFrom(nav: NavState): ExploreSearch {
+  const seeds = nav.explore.seeds.map((seed) => refKey(seed)).join(",");
+  const related = nav.explore.view === "related" ? keptRelated(seeds, nav.explore.related) : undefined;
   return {
-    seeds: nav.explore.seeds.map((seed) => refKey(seed)).join(","),
+    seeds,
     view: nav.explore.view,
     open: refKey(nav.explore.open),
+    ...(related ? { related } : {}),
   };
 }
 
@@ -157,6 +191,7 @@ export function sameNav(a: NavState, b: NavState): boolean {
   return (
     a.mode === b.mode &&
     a.explore.view === b.explore.view &&
+    (a.explore.related ?? null) === (b.explore.related ?? null) &&
     refKey(a.explore.open) === refKey(b.explore.open) &&
     hitsEqual(a.explore.seeds, b.explore.seeds) &&
     hitEqual(a.path.a, b.path.a) &&
@@ -233,6 +268,7 @@ export function resolveNav(pathname: string, search: Record<string, unknown>, st
       seeds: mode === "explore" ? hitsFrom(parseRefList(loose.seeds), snap?.explore.seeds) : (snap?.explore.seeds ?? []),
       open: mode === "explore" ? parseRef(loose.open) : (snap?.explore.open ?? null),
       view: mode === "explore" ? loose.view : (snap?.explore.view ?? "connections"),
+      related: mode === "explore" ? (keptRelated(loose.seeds, loose.related) ?? null) : (snap?.explore.related ?? null),
     },
     path: {
       a: mode === "path" ? hitFromRef(loose.a, snap?.path.a) : (snap?.path.a ?? null),
@@ -252,6 +288,7 @@ function looseSearch(search: Record<string, unknown>) {
   return {
     seeds: typeof search.seeds === "string" ? canonicalSeedList(search.seeds) : "",
     view: search.view === "related" ? "related" : "connections",
+    related: asEntityType(search.related),
     open: typeof search.open === "string" ? canonicalRef(search.open) : "",
     a: typeof search.a === "string" ? canonicalRef(search.a) : "",
     b: typeof search.b === "string" ? canonicalRef(search.b) : "",
@@ -282,6 +319,8 @@ function isNavState(state: unknown): state is NavState {
   if (!value.explore || !Array.isArray(value.explore.seeds) || (value.explore.view !== "connections" && value.explore.view !== "related")) {
     return false;
   }
+  const related = value.explore.related;
+  if (related != null && related !== "artist" && related !== "label" && related !== "release") return false;
   if (!value.path || (value.path.kind !== "shortest" && value.path.kind !== "random")) return false;
   // A missing seed must not throw the snapshot away. That is what kept the names.
   if (value.path.seed != null && typeof value.path.seed !== "number") return false;

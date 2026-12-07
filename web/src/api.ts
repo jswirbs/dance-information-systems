@@ -46,10 +46,10 @@ async function apiError(response: Response): Promise<ApiError> {
 
 export const api = {
   search: (q: string) => getJson<SearchHit[]>(`/api/search?q=${encodeURIComponent(q)}`),
-  related: (seeds: Seed[], mode: ExploreMode, limit = 25) =>
-    postJson<RelatedRow[]>("/api/related", { seeds, mode, limit }),
-  graph: (seeds: Seed[], mode: ExploreMode, nodeCap: number) =>
-    postJson<GraphPayload>("/api/graph", { seeds, mode, nodeCap }),
+  related: (seeds: Seed[], mode: ExploreMode, limit = 25, target?: EntityType) =>
+    postJson<RelatedRow[]>("/api/related", { seeds, mode, limit, ...(target ? { target } : {}) }),
+  graph: (seeds: Seed[], mode: ExploreMode, nodeCap: number, target?: EntityType) =>
+    postJson<GraphPayload>("/api/graph", { seeds, mode, nodeCap, ...(target ? { target } : {}) }),
   expand: (type: EntityType, id: number, present: Seed[], limit = 8) =>
     postJson<GraphPayload>("/api/expand", { type, id, present, limit }),
   path: (stops: Seed[], kind: PathKind, seed: number, avoid?: string) =>

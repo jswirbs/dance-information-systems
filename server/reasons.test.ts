@@ -103,6 +103,34 @@ test("formatScoreNote shows how a similar release was scored", () => {
   );
 });
 
+test("formatScoreNote states each rule once when a similarity sits next to a catalog tie", () => {
+  const note = formatScoreNote([
+    { seedName: "Kassem Mosse", score: { kind: "catalog", primaryLabels: 3, appearLabels: 0, sharedReleases: 8 } },
+    { seedName: "Workshop", score: { kind: "tie", primary: 14, appearances: 2, remixes: 2 } },
+  ]);
+  assert.equal(
+    note,
+    "A primary label counts 1, any other shared label 0.25, and a shared release 2.\nOn this label, a primary release counts 1, an appearance 0.5, and a remix 0.25, up to 4.\n\nVia Kassem Mosse: 19 = 3 primary × 1 + 8 releases × 2.\nVia Workshop: 4 = 14 primary × 1 + 2 appearances × 0.5 + 2 remixes × 0.25, capped at 4.",
+  );
+});
+
+test("formatScoreNote states the release rule and the role rule once", () => {
+  const note = formatScoreNote([
+    {
+      seedName: "Forever",
+      score: { kind: "release", labels: 1, primaryArtists: 0, creditPoints: 0, styles: 0, yearClose: false },
+    },
+    { seedName: "Kassem Mosse", score: { kind: "role", role: "primary" } },
+    { seedName: "Workshop", score: { kind: "role", role: "issued" } },
+  ]);
+  assert.ok(note.startsWith("A shared label counts 2."));
+  assert.ok(note.includes("A primary credit counts 2, an appearance 1, and a remix 0.5. Issuing the release counts 2."));
+  assert.ok(note.includes("Via Kassem Mosse: 2 = primary credit × 2."));
+  assert.ok(note.includes("Via Workshop: 2 = issued × 2."));
+  const rule = "A primary credit counts 2, an appearance 1, and a remix 0.5. Issuing the release counts 2.";
+  assert.equal(note.split(rule).length, 2);
+});
+
 test("formatScoreNote describes release counts, credits, and the issuing label", () => {
   assert.equal(
     formatScoreNote([{ seedName: "Rhyw", score: { kind: "releases", count: 10, onLabel: false } }]),

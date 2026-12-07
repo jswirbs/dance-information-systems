@@ -15,6 +15,11 @@ import {
 
 const fallbackSeed = Date.now();
 
+function relatedQuery(searchStr: string): string {
+  const raw = searchStr.startsWith("?") ? searchStr.slice(1) : searchStr;
+  return new URLSearchParams(raw).get("related") ?? "";
+}
+
 export function useCatalogNav() {
   const location = useRouterState({ select: (state) => state.location });
   const go = useNavigate();
@@ -82,6 +87,14 @@ export function useHydrateNav() {
       cancelled = true;
     };
   }, [missingKey, navigateRef, navRef]);
+
+  const relatedParam = nav.mode === "explore" ? relatedQuery(location.searchStr) : "";
+  const emittedRelated = nav.mode === "explore" && nav.explore.view === "related" ? (exploreSearchFrom(nav).related ?? "") : "";
+  useEffect(() => {
+    if (nav.mode !== "explore") return;
+    if (relatedParam === emittedRelated) return;
+    navigateRef.current(navRef.current, { replace: true });
+  }, [nav.mode, relatedParam, emittedRelated, navigateRef, navRef]);
 
   const urlSeed = typeof (location.search as { seed?: unknown }).seed === "number" ? (location.search as { seed: number }).seed : null;
   useEffect(() => {

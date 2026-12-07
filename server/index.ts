@@ -24,7 +24,8 @@ app.post("/api/related", async (c) => {
   const mode = parseMode(body?.mode);
   if (!seeds || !mode) return c.json({ error: "seeds and mode are required" }, 400);
   const limit = clampRange(body?.limit, 25, 1, MAX_NODE_CAP);
-  return c.json(await exploreRows(seeds, mode, limit));
+  const target = parseType(body?.target) ?? undefined;
+  return c.json(await exploreRows(seeds, mode, limit, mode === "related" ? target : undefined));
 });
 
 app.post("/api/path", async (c) => {
@@ -49,7 +50,8 @@ app.post("/api/graph", async (c) => {
   const mode = parseMode(body?.mode);
   if (!seeds || !mode) return c.json({ error: "seeds and mode are required" }, 400);
   const nodeCap = clampRange(body?.nodeCap, DEFAULT_NODE_CAP, MIN_NODE_CAP, MAX_NODE_CAP);
-  return c.json(await graphFor(seeds, mode, nodeCap));
+  const target = parseType(body?.target) ?? undefined;
+  return c.json(await graphFor(seeds, mode, nodeCap, mode === "related" ? target : undefined));
 });
 
 app.post("/api/expand", async (c) => {

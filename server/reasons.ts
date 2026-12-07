@@ -10,6 +10,8 @@ export type ReleaseBridge = {
   id: number;
   title: string;
   remix: boolean;
+  year?: number | null;
+  labelIds?: number[];
 };
 
 export type ScoreInput =
@@ -24,6 +26,8 @@ export type ScoreInput =
       yearClose: boolean;
     }
   | { kind: "releases"; count: number; onLabel: boolean }
+  | { kind: "tie"; primary: number; appearances: number; remixes: number }
+  | { kind: "role"; role: "primary" | "appearance" | "remix" | "issued" }
   | { kind: "credit" }
   | { kind: "issued" };
 
@@ -41,10 +45,17 @@ export type ReasonInput = {
 };
 
 const CATALOG = "Calculated from shared catalogue:\nA primary label counts 1, any other shared label 0.25, and a shared release 2.";
+const CATALOG_LINE = "A primary label counts 1, any other shared label 0.25, and a shared release 2.";
 const ROSTER =
   "Calculated from shared roster:\nArtists on both labels count more when primary on both, and less when an artist is on many labels.\nA parent or sublabel link adds 1.5.";
+const ROSTER_LINE =
+  "Artists on both labels count more when primary on both, and less when an artist is on many labels.\nA parent or sublabel link adds 1.5.";
 const RELEASE =
   "Calculated from shared releases:\nA shared label counts 2.\nA shared primary artist counts 4.\nShared credits count 1, up to 3.\nA shared style counts 1, up to 3.\nReleases within 3 years count 1.";
+const RELEASE_LINE =
+  "A shared label counts 2.\nA shared primary artist counts 4.\nShared credits count 1, up to 3.\nA shared style counts 1, up to 3.\nReleases within 3 years count 1.";
+const TIE_LINE = "On this label, a primary release counts 1, an appearance 0.5, and a remix 0.25, up to 4.";
+const ROLE_LINE = "A primary credit counts 2, an appearance 1, and a remix 0.5. Issuing the release counts 2.";
 
 /** Turn per-seed pieces into the row sentence and the score tooltip. */
 export function formatReasons(pieces: ReasonInput[]): { reason: string; reasons: ReasonPiece[]; scoreNote: string } {
@@ -66,13 +77,24 @@ export function formatScoreNote(pieces: Pick<ReasonInput, "seedName" | "score">[
   if (scored.length === 0) return "";
   const kind = scored[0].score.kind;
   if (!scored.every((piece) => piece.score.kind === kind)) {
-    return scored
+    const kinds: ScoreInput["kind"][] = [];
+    for (const piece of scored) {
+      if (!kinds.includes(piece.score.kind)) kinds.push(piece.score.kind);
+    }
+    const rules = kinds.map((item) => shortRule(item)).filter((line) => line.length > 0);
+    const lines = scored
       .map((piece) => {
-        const note = singleScore(piece.score);
-        return note ? `Via ${piece.seedName} — ${note}` : "";
+        const math = equation(piece.score);
+        return math ? `Via ${piece.seedName}: ${math}` : "";
       })
-      .filter((note) => note.length > 0)
-      .join(" ");
+      .filter((line) => line.length > 0);
+    if (lines.length === 0) return "";
+    return rules.length > 0 ? `${rules.join("\n")}\n\n${lines.join("\n")}` : lines.join("\n");
+  }
+  if (kind === "tie" || kind === "role") {
+    const rule = kind === "tie" ? TIE_LINE : ROLE_LINE;
+    const math = scored.length === 1 ? equation(scored[0]!.score) : viaEquations(scored);
+    return math ? `${rule}\n\n${math}` : rule;
   }
   if (kind === "credit") {
     return scored.length > 1
@@ -101,25 +123,37 @@ export function formatScoreNote(pieces: Pick<ReasonInput, "seedName" | "score">[
   return `${ruleFor(kind)}\n\n${math}`;
 }
 
-function singleScore(score: ScoreInput): string {
-  if (score.kind === "credit") return "Calculated from credits on this release:\nEach credit scores 1.";
-  if (score.kind === "issued") return "Calculated from the label that issued this release:\nEach label scores 1.";
-  if (score.kind === "releases") return releaseCountSentence(score);
-  const math = equation(score);
-  if (!math) return "";
-  return `${ruleFor(score.kind)}\n\n${math}`;
-}
-
 function ruleFor(kind: "catalog" | "roster" | "release"): string {
   if (kind === "catalog") return CATALOG;
   if (kind === "roster") return ROSTER;
   return RELEASE;
 }
 
+function shortRule(kind: ScoreInput["kind"]): string {
+  if (kind === "catalog") return CATALOG_LINE;
+  if (kind === "roster") return ROSTER_LINE;
+  if (kind === "release") return RELEASE_LINE;
+  if (kind === "tie") return TIE_LINE;
+  if (kind === "role") return ROLE_LINE;
+  return "";
+}
+
+function viaEquations(scored: { seedName: string; score: ScoreInput }[]): string {
+  return scored
+    .map((piece) => {
+      const math = equation(piece.score);
+      return math ? `Via ${piece.seedName}: ${math}` : "";
+    })
+    .filter((line) => line.length > 0)
+    .join("\n");
+}
+
 function equation(score: ScoreInput): string {
   const parts = scoreParts(score);
   if (parts.length === 0) return "";
-  return `${points(scoreValue(score))} = ${parts.join(" + ")}.`;
+  const capped = score.kind === "tie" && score.primary + score.appearances * 0.5 + score.remixes * 0.25 > 4;
+  const tail = capped ? ", capped at 4" : "";
+  return `${points(scoreValue(score))} = ${parts.join(" + ")}${tail}.`;
 }
 
 function scoreValue(score: ScoreInput): number {
@@ -129,7 +163,19 @@ function scoreValue(score: ScoreInput): number {
     return score.labels * 2 + score.primaryArtists * 4 + score.creditPoints + score.styles + (score.yearClose ? 1 : 0);
   }
   if (score.kind === "releases") return score.count;
+  if (score.kind === "tie") return catalogTieValue(score);
+  if (score.kind === "role") return roleValue(score.role);
   return 1;
+}
+
+function catalogTieValue(score: Extract<ScoreInput, { kind: "tie" }>): number {
+  return Math.min(4, score.primary + score.appearances * 0.5 + score.remixes * 0.25);
+}
+
+function roleValue(role: Extract<ScoreInput, { kind: "role" }>["role"]): number {
+  if (role === "primary" || role === "issued") return 2;
+  if (role === "appearance") return 1;
+  return 0.5;
 }
 
 function releaseCountSentence(score: Extract<ScoreInput, { kind: "releases" }>): string {
@@ -161,6 +207,19 @@ function scoreParts(score: ScoreInput): string[] {
     if (score.styles > 0) parts.push(`${countPhrase(score.styles, "style")} × 1`);
     if (score.yearClose) parts.push("within 3 years × 1");
     return parts;
+  }
+  if (score.kind === "tie") {
+    const parts: string[] = [];
+    if (score.primary > 0) parts.push(`${amount(score.primary)} primary × 1`);
+    if (score.appearances > 0) parts.push(`${amount(score.appearances)} ${score.appearances === 1 ? "appearance" : "appearances"} × 0.5`);
+    if (score.remixes > 0) parts.push(`${amount(score.remixes)} ${score.remixes === 1 ? "remix" : "remixes"} × 0.25`);
+    return parts;
+  }
+  if (score.kind === "role") {
+    if (score.role === "primary") return ["primary credit × 2"];
+    if (score.role === "appearance") return ["appearance × 1"];
+    if (score.role === "remix") return ["remix × 0.5"];
+    return ["issued × 2"];
   }
   return [];
 }
