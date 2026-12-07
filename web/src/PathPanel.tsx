@@ -8,6 +8,7 @@ import { warmupYouTube } from "./PathPlayer";
 import { PATH_SOURCE, usePlayback, type Playable } from "./player";
 import { SearchSuggest } from "./SearchSuggest";
 import { Ellipsis } from "./ellipsis";
+import { OverflowInput, useOverflowTitle } from "./tooltip";
 import { ScrollList, Thumb } from "./ui";
 
 const SLOT_LABELS = ["A", "B"];
@@ -161,11 +162,12 @@ export function PathPanel({
               <span className="path-slot-label">{label}</span>
               <div className="path-slot-body">
                 {searching ? (
-                  <input
-                    ref={(node) => {
+                  <OverflowInput
+                    inputRef={(node) => {
                       inputs.current[index] = node;
                     }}
                     className="path-slot-input"
+                    tip={(queries[index] ?? "") || "Search artists, labels, or releases"}
                     value={queries[index] ?? ""}
                     placeholder="Search artists, labels, or releases"
                     aria-label={`Search stop ${label}`}
@@ -197,7 +199,7 @@ export function PathPanel({
                   />
                 ) : (
                   <button type="button" className="path-slot-value" onClick={() => focusSlot(index)}>
-                    <strong>{stop.name || "…"}</strong>
+                    <StopName name={stop.name || "…"} />
                     <small>{stop.type}</small>
                   </button>
                 )}
@@ -316,6 +318,15 @@ function RegenIcon({ spin }: { spin: number }) {
       <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" strokeLinecap="round" strokeLinejoin="round" />
       <path d="M16 16h5v5" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
+  );
+}
+
+function StopName({ name }: { name: string }) {
+  const tip = useOverflowTitle<HTMLElement>(name);
+  return (
+    <strong ref={tip.ref} title={tip.title}>
+      {name}
+    </strong>
   );
 }
 

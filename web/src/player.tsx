@@ -1,6 +1,7 @@
 import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { EntityType } from "../../shared/types";
 import { YouTubePlayer } from "./PathPlayer";
+import { useOverflowTitle } from "./tooltip";
 import { parseOptionalBool, serializeOptionalBool, usePref } from "./prefs";
 import { resolveYouTubeId } from "./youtubeResolve";
 
@@ -322,6 +323,15 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function playingLine(heading: PlayingHeading): string {
+  return `${heading.artists.map((artist) => artist.label).join(", ")}${heading.separator}${heading.title}`;
+}
+
+function nowPlayingDetail(releaseName: string | null, meta: string | null): string {
+  if (releaseName && meta) return `${releaseName} · ${meta}`;
+  return releaseName || meta || "";
+}
+
 function PlayingTitle({
   title,
   artists,
@@ -375,15 +385,19 @@ function NowPlaying({
   onNext: () => void;
   onEnded: () => void;
 }) {
+  const titleText = playingLine(playingHeading(session.title, session.artists));
+  const detailText = nowPlayingDetail(session.releaseName, session.meta);
+  const titleTip = useOverflowTitle<HTMLElement>(titleText);
+  const detailTip = useOverflowTitle<HTMLElement>(detailText);
   return (
     <div className={`now-playing${videoOpen ? " video-open" : ""}`}>
       <div className="now-playing-head">
         <span className="now-playing-copy">
-          <strong>
+          <strong ref={titleTip.ref} title={titleTip.title}>
             <PlayingTitle title={session.title} artists={session.artists} onOpen={onOpen} />
           </strong>
-          {(session.releaseName || session.meta) && (
-            <small>
+          {detailText && (
+            <small ref={detailTip.ref} title={detailTip.title}>
               {session.releaseName && session.releaseId != null ? (
                 <button type="button" className="text-button" onClick={() => onOpen("release", session.releaseId!)}>
                   {session.releaseName}

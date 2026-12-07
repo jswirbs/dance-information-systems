@@ -10,6 +10,7 @@ import { PathPanel, pathProblemTitle } from "./PathPanel";
 import { usePref } from "./prefs";
 import { SearchSuggest } from "./SearchSuggest";
 import { ThemeToggle } from "./theme";
+import { OverflowInput } from "./tooltip";
 import { Detail, MissingDetail, type DetailAction } from "./ui";
 import { useHydrateNav } from "./useNav";
 
@@ -558,7 +559,8 @@ export function App() {
               <p className="mode-lead"><strong>Explore</strong> the connections surrounding any artist(s), label(s), or release(s)</p>
               <label className="search">
                 <span className="search-field">
-                  <input
+                  <OverflowInput
+                    tip={query || "Search artists, labels, or releases"}
                     value={query}
                     onChange={(event) => setQuery(event.target.value)}
                     onFocus={() => setSearchOpen(true)}

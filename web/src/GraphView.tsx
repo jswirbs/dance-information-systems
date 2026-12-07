@@ -364,7 +364,8 @@ export function GraphView({
   }, [data, ready, activeLayout, relatedType, exploreMode]);
 
   useEffect(() => {
-    if (activeLayout !== "proximity") return;
+    // Path framing fits the whole chain. Both explore layouts zoom to a node picked after the graph is already on screen.
+    if (activeLayout === "path") return;
     if (!selectedId) {
       focusedId.current = null;
       drawnGraph.current = data;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
 
 export const TOOLTIP_DELAY = 800;
 
@@ -132,6 +132,78 @@ export function useDelayedTip<T extends HTMLElement>(enabled: boolean, delay = T
   }, [open, hide]);
 
   return { ref, tip: enabled ? tip : null, enter, leave };
+}
+
+/** Native title tooltip, the same kind as the theme and settings buttons, and only while `text` is cut off. */
+export function useOverflowTitle<T extends HTMLElement>(text: string) {
+  const ref = useRef<T>(null);
+  const [title, setTitle] = useState<string | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+
+    const measure = () => {
+      const cut = lineIsCut(node, text);
+      const next = cut && text ? text : undefined;
+      setTitle((current) => (current === next ? current : next));
+    };
+
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    document.fonts?.addEventListener("loadingdone", measure);
+    return () => {
+      observer.disconnect();
+      document.fonts?.removeEventListener("loadingdone", measure);
+    };
+  }, [text]);
+
+  return { ref, title };
+}
+
+/** An input whose placeholder or value is cut off gets the same native title tooltip. */
+export function OverflowInput({
+  tip,
+  inputRef,
+  title,
+  ...props
+}: InputHTMLAttributes<HTMLInputElement> & {
+  tip: string;
+  inputRef?: (node: HTMLInputElement | null) => void;
+}) {
+  const overflow = useOverflowTitle<HTMLInputElement>(tip);
+  return (
+    <input
+      {...props}
+      ref={(node) => {
+        overflow.ref.current = node;
+        inputRef?.(node);
+      }}
+      title={overflow.title ?? title}
+    />
+  );
+}
+
+let textCanvas: CanvasRenderingContext2D | null | undefined;
+
+function lineIsCut(node: HTMLElement, text: string): boolean {
+  if (node.clientWidth <= 0) return false;
+  // An empty input's scroll width ignores the placeholder, so measure that string.
+  if (node instanceof HTMLInputElement && node.value.length === 0) return textWidth(node, text) > contentWidth(node);
+  return node.scrollWidth > node.clientWidth;
+}
+
+function contentWidth(node: HTMLElement): number {
+  const style = getComputedStyle(node);
+  return node.clientWidth - (Number.parseFloat(style.paddingLeft) || 0) - (Number.parseFloat(style.paddingRight) || 0);
+}
+
+function textWidth(node: HTMLElement, text: string): number {
+  if (textCanvas === undefined) textCanvas = document.createElement("canvas").getContext("2d");
+  if (!textCanvas) return 0;
+  textCanvas.font = getComputedStyle(node).font;
+  return textCanvas.measureText(text).width;
 }
 
 export function HoverTip({ tip, children }: { tip: TipPlace; children: ReactNode }) {

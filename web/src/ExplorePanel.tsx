@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import type { EntityType, ExploreMode, RelatedRow, SearchHit } from "../../shared/types";
 import { Ellipsis } from "./ellipsis";
-import { HoverTip, useDelayedTip } from "./tooltip";
+import { HoverTip, useDelayedTip, useOverflowTitle } from "./tooltip";
 import { ScrollList, Thumb } from "./ui";
 
 export function ExplorePanel({
@@ -82,7 +82,7 @@ export function ExplorePanel({
                       <Thumb url={row.thumbUrl} name={row.name} type={row.type} />
                       <span className="row-copy">
                         <strong>
-                          <span className="row-name">{row.name}</span>
+                          <RowName name={row.name} />
                           {mode === "related" && row.scoreNote && <ScoreMark value={row.score} note={row.scoreNote} />}
                         </strong>
                         <small>{row.reason}</small>
@@ -99,6 +99,15 @@ export function ExplorePanel({
         </>
       )}
     </>
+  );
+}
+
+function RowName({ name }: { name: string }) {
+  const tip = useOverflowTitle<HTMLSpanElement>(name);
+  return (
+    <span className="row-name" ref={tip.ref} title={tip.title}>
+      {name}
+    </span>
   );
 }
 
