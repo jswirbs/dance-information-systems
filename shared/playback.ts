@@ -8,12 +8,12 @@ export function firstTitledTrackIndex(tracks: readonly { title: string }[]): num
 }
 
 export function playbackProblemMessage(type: EntityType, problem: PlaybackProblem): string {
-  if (problem === "no_video") return "No video found.";
-  if (problem === "unavailable") return "Couldn't load playback.";
+  if (problem === "no_video") return "No video found";
+  if (problem === "unavailable") return "Couldn't load playback";
   if (problem === "no_tracks") {
-    return type === "release" ? "This release has no tracks." : "The latest release has no tracks.";
+    return type === "release" ? "This release has no tracks" : "The latest release has no tracks";
   }
-  if (type === "label") return "This label has no releases.";
-  if (type === "artist") return "This artist has no releases.";
-  return "Nothing to play.";
+  if (type === "label") return "This label has no releases";
+  if (type === "artist") return "This artist has no releases";
+  return "Nothing to play";
 }

@@ -9,10 +9,10 @@ test("the first titled track skips blank heading rows", () => {
 });
 
 test("playback problems say why nothing can play", () => {
-  assert.equal(playbackProblemMessage("artist", "no_release"), "This artist has no releases.");
-  assert.equal(playbackProblemMessage("label", "no_release"), "This label has no releases.");
-  assert.equal(playbackProblemMessage("release", "no_tracks"), "This release has no tracks.");
-  assert.equal(playbackProblemMessage("label", "no_tracks"), "The latest release has no tracks.");
-  assert.equal(playbackProblemMessage("release", "no_video"), "No video found.");
-  assert.equal(playbackProblemMessage("artist", "unavailable"), "Couldn't load playback.");
+  assert.equal(playbackProblemMessage("artist", "no_release"), "This artist has no releases");
+  assert.equal(playbackProblemMessage("label", "no_release"), "This label has no releases");
+  assert.equal(playbackProblemMessage("release", "no_tracks"), "This release has no tracks");
+  assert.equal(playbackProblemMessage("label", "no_tracks"), "The latest release has no tracks");
+  assert.equal(playbackProblemMessage("release", "no_video"), "No video found");
+  assert.equal(playbackProblemMessage("artist", "unavailable"), "Couldn't load playback");
 });

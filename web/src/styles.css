@@ -438,7 +438,7 @@ main {
 }
 .play-toggle:disabled { opacity: 0.4; cursor: default; }
 .play-toggle.is-blocked { opacity: 0.45; }
-.play-toggle.is-static { cursor: help; }
+.play-toggle.is-static { cursor: default; }
 .play-toggle svg { width: 14px; height: 14px; fill: currentColor; display: block; }
 .play-toggle.is-blocked svg { fill: none; stroke: currentColor; stroke-width: 2; }
 .tracks .play-toggle-wrap,

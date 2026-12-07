@@ -1,6 +1,5 @@
 import { BlockedIcon, PauseIcon, PlayIcon } from "./PathPlayer";
 import { Ellipsis } from "./ellipsis";
-import { HoverTip, useDelayedTip } from "./tooltip";
 
 export function PlayToggle({
   paused,
@@ -24,16 +23,15 @@ export function PlayToggle({
   onToggle: () => void;
 }) {
   const blocked = error != null && !busy;
-  const tip = useDelayedTip<HTMLSpanElement>(blocked);
   const action = paused ? "Play" : "Pause";
   const label = busy ? "Finding video" : blocked && error ? error : name ? `${action} ${name}` : action;
   return (
-    <span className={`play-toggle-wrap${className ? ` ${className}` : ""}`} ref={tip.ref} onMouseEnter={tip.enter} onMouseLeave={tip.leave}>
+    <span className={`play-toggle-wrap${className ? ` ${className}` : ""}`}>
       <button
         type="button"
         className={`play-toggle${blocked ? " is-blocked" : ""}${blocked && !retry ? " is-static" : ""}`}
         aria-label={label ?? undefined}
-        title={titled && !blocked ? label : undefined}
+        title={blocked || titled ? label : undefined}
         aria-disabled={blocked && !retry ? true : undefined}
         onClick={(event) => {
           event.stopPropagation();
@@ -43,7 +41,6 @@ export function PlayToggle({
       >
         {busy ? <Ellipsis /> : blocked ? <BlockedIcon /> : paused ? <PlayIcon /> : <PauseIcon />}
       </button>
-      {tip.tip && error ? <HoverTip tip={tip.tip}>{error}</HoverTip> : null}
     </span>
   );
 }

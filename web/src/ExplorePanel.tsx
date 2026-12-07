@@ -83,7 +83,7 @@ export function ExplorePanel({
                       <span className="row-copy">
                         <strong>
                           <span className="row-name">{row.name}</span>
-                          {row.scoreNote && <ScoreMark value={row.score} note={row.scoreNote} />}
+                          {mode === "related" && row.scoreNote && <ScoreMark value={row.score} note={row.scoreNote} />}
                         </strong>
                         <small>{row.reason}</small>
                         {row.type === "release" && (
