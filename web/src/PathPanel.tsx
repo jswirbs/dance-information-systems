@@ -376,13 +376,13 @@ function PlaylistRow({
           {track.artistId != null && track.artistName ? (
             <button
               type="button"
-              className="text-button playlist-artist"
+              className="playlist-artist"
               onClick={(event) => {
                 event.stopPropagation();
                 onOpen("artist", track.artistId!);
               }}
             >
-              {track.artistName}
+              <span className="text-button">{track.artistName}</span>
             </button>
           ) : (
             track.artistName
@@ -394,13 +394,13 @@ function PlaylistRow({
           {track.releaseName && (
             <button
               type="button"
-              className="text-button playlist-release"
+              className="playlist-release"
               onClick={(event) => {
                 event.stopPropagation();
                 onOpen("release", track.releaseId);
               }}
             >
-              {track.releaseName}
+              <span className="text-button">{track.releaseName}</span>
             </button>
           )}
           {track.releaseName && meta ? " · " : ""}
