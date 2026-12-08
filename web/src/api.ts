@@ -52,8 +52,8 @@ export const api = {
     postJson<GraphPayload>("/api/graph", { seeds, mode, nodeCap, ...(target ? { target } : {}) }),
   expand: (type: EntityType, id: number, present: Seed[], limit = 8) =>
     postJson<GraphPayload>("/api/expand", { type, id, present, limit }),
-  path: (stops: Seed[], kind: PathKind, seed: number, avoid?: string) =>
-    postJson<PathPayload>("/api/path", { stops, kind, seed, ...(avoid ? { avoid } : {}) }),
+  path: (stops: Seed[], kind: PathKind, seed: number, avoid?: string, show?: Record<string, boolean>) =>
+    postJson<PathPayload>("/api/path", { stops, kind, seed, ...(avoid ? { avoid } : {}), ...(show ? { show } : {}) }),
   youtubeSearch: (q: string) => getJson<{ videoId: string | null; searchUrl: string }>(`/api/youtube-search?q=${encodeURIComponent(q)}`),
   entity: (type: EntityType, id: number) => getJson<EntityDetail>(`/api/entities/${type}/${id}`),
   summary: (refs: Seed[]) =>

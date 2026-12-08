@@ -195,6 +195,7 @@ main {
   font: inherit;
   line-height: inherit;
   color: inherit;
+  text-align: start;
   text-decoration: underline;
   cursor: pointer;
   vertical-align: baseline;
@@ -412,7 +413,8 @@ main {
 }
 
 .path-empty { margin: 8px 0; }
-.path-empty-detail { margin: 4px 0 0; }
+.path-empty p { margin: 0; }
+.path-empty p.path-empty-detail { margin-top: 3px; opacity: 0.7; }
 
 .playlist-row {
   display: flex;
@@ -433,7 +435,8 @@ main {
 .playlist-row strong { display: block; }
 .playlist-row .playlist-artist,
 .playlist-row .playlist-release {
-  display: inline;
+  /* The name has to share the line with the title or the duration that follows it. */
+  display: contents;
   width: auto;
   padding: 0;
   border: 0;
@@ -736,6 +739,7 @@ main {
 .map .force-graph-container { background: var(--bg); }
 .graph-empty, .map-note { padding: 12px; }
 .graph-empty { font-style: italic; }
+.graph-empty p { margin: 0; }
 .map-note { position: absolute; left: 0; right: 0; bottom: 0; margin: 0; pointer-events: none; }
 
 .graph-settings {
@@ -860,11 +864,20 @@ main {
 
 .context-menu button + button { border-top: 1px solid var(--line); }
 
+.graph-settings-panel .graph-cap-block { display: grid; gap: 2px; }
+
 .graph-settings-panel .graph-cap {
   display: flex;
   align-items: center;
   gap: 8px;
   white-space: nowrap;
+}
+
+.graph-cap-count {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.2;
+  opacity: 0.45;
 }
 
 .graph-settings-panel .graph-cap input {
@@ -879,6 +892,8 @@ main {
   font-variant-numeric: tabular-nums;
 }
 
+.graph-settings-reset { justify-self: start; }
+
 .graph-settings-panel fieldset {
   border: 1px solid var(--line);
   margin: 0;
@@ -889,6 +904,8 @@ main {
 
 .graph-settings-panel legend { padding: 0 4px; }
 .graph-settings-panel label { display: flex; gap: 6px; align-items: center; }
+.graph-settings-panel label.show-nested { margin-left: 20px; }
+.graph-settings-panel label span.is-muted { opacity: 0.45; }
 .error { color: var(--danger); }
 
 .now-playing {

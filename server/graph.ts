@@ -1,6 +1,6 @@
 import { asNumber, asString, withSession } from "../shared/db.js";
 import { keepSeedComponent } from "../shared/connected.js";
-import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP, RELATED_LIST_LIMIT } from "../shared/constants.js";
+import { DEFAULT_NODE_CAP, IDENTITY_CAP, MAX_NODE_CAP, MIN_NODE_CAP, RELATED_LIST_LIMIT } from "../shared/constants.js";
 import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload, Seed } from "../shared/types.js";
 import { neoLabel } from "./cypher.js";
 import { packConnections, seedFullyPacked, type BridgedPiece, type CatalogPiece, type SeedCatalog } from "./packGraph.js";
@@ -415,6 +415,7 @@ async function seedCatalog(seed: Seed, limit: number): Promise<SeedCatalog> {
         year: record ? asNumber(record.get("year")) : null,
       },
       aliases: [],
+      members: [],
       bridged: [],
       releases: [],
       directs: [],
@@ -423,9 +424,23 @@ async function seedCatalog(seed: Seed, limit: number): Promise<SeedCatalog> {
       catalog.aliases = pieces(await session.run(
         `MATCH (seed:Artist {discogsId: $id})-[:ALIAS_OF]-(alias:Artist)
          WHERE alias <> seed
-         RETURN DISTINCT alias.discogsId AS id, alias.name AS name
-         ORDER BY alias.name
-         LIMIT ${take}`,
+         WITH DISTINCT alias
+         OPTIONAL MATCH (alias)-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)
+         WITH alias, count(DISTINCT r) AS releases
+         RETURN alias.discogsId AS id, alias.name AS name
+         ORDER BY releases DESC, alias.name
+         LIMIT ${IDENTITY_CAP}`,
+        { id: seed.id },
+      ), "artist");
+      catalog.members = pieces(await session.run(
+        `MATCH (seed:Artist {discogsId: $id})-[:MEMBER_OF]-(member:Artist)
+         WHERE member <> seed AND coalesce(member.bridge, false) = false
+         WITH DISTINCT member
+         OPTIONAL MATCH (member)-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)
+         WITH member, count(DISTINCT r) AS releases
+         RETURN member.discogsId AS id, member.name AS name
+         ORDER BY releases DESC, member.name
+         LIMIT ${IDENTITY_CAP}`,
         { id: seed.id },
       ), "artist");
       catalog.bridged = bridges(await session.run(

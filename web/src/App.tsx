@@ -8,6 +8,7 @@ import { GraphView } from "./GraphView";
 import { hrefFor, refKey, sameNav, seedTypes, type NavState } from "./nav";
 import { PathPanel, pathProblemTitle } from "./PathPanel";
 import { usePref } from "./prefs";
+import { DEFAULT_SHOW, SHOW_PREF, parseShow, serializeShow } from "./showGraph";
 import { SearchSuggest } from "./SearchSuggest";
 import { ThemeToggle } from "./theme";
 import { OverflowInput } from "./tooltip";
@@ -49,12 +50,28 @@ function exploreCacheKey(seeds: SearchHit[], view: string, cap: number, related:
   return `${view}|${related}|${cap}|${seeds.map((seed) => refKey(seed)).join(",")}`;
 }
 
-function pathCacheKey(a: SearchHit, b: SearchHit, kind: string, seed: number): string {
-  return `${refKey(a)}|${refKey(b)}|${kind}|${seed}`;
+function pathCacheKey(a: SearchHit, b: SearchHit, kind: string, seed: number, showKey: string): string {
+  return `${refKey(a)}|${refKey(b)}|${kind}|${seed}|${showKey}`;
 }
 
 function appliedSeedOf(payload: PathPayload, requested: number): number {
   return typeof payload.appliedSeed === "number" && Number.isFinite(payload.appliedSeed) ? payload.appliedSeed : requested;
+}
+
+/** Two stops with no walk between them. The graph shows them unconnected. */
+function stopsGraph(stops: Array<SearchHit | null>): GraphPayload | null {
+  const present = stops.filter((stop): stop is SearchHit => stop != null);
+  if (present.length < 2) return null;
+  return {
+    nodes: present.map((stop) => ({
+      id: `${stop.type}:${stop.id}`,
+      entityType: stop.type,
+      discogsId: stop.id,
+      name: stop.name || "…",
+      seed: true,
+    })),
+    links: [],
+  };
 }
 
 function pathSignature(payload: PathPayload | null): string {
@@ -108,6 +125,8 @@ export function App() {
   const [focused, setFocused] = useState(0);
   const pathKind = nav.path.kind;
   const pathSeed = nav.path.seed;
+  const [pathShow] = usePref(SHOW_PREF, DEFAULT_SHOW, parseShow, serializeShow);
+  const pathShowKey = serializeShow(pathShow);
   const regenEpoch = useRef(0);
   const [pathPayload, setPathPayload] = useState<PathPayload | null>(null);
   const [pathError, setPathError] = useState<string | null>(null);
@@ -118,7 +137,7 @@ export function App() {
   const exploreKeyRef = useRef(exploreKey);
   exploreKeyRef.current = exploreKey;
   const pathKey =
-    nav.path.a && nav.path.b ? pathCacheKey(nav.path.a, nav.path.b, pathKind, pathSeed) : "";
+    nav.path.a && nav.path.b ? pathCacheKey(nav.path.a, nav.path.b, pathKind, pathSeed, pathShowKey) : "";
   const open = mode === "explore" ? nav.explore.open : nav.path.open;
   const openKey = `${mode}:${open ? refKey(open) : ""}`;
 
@@ -301,6 +320,7 @@ export function App() {
         "random",
         seed,
         shown || undefined,
+        pathShow,
       );
       if (epoch !== regenEpoch.current) return;
       const latest = navRef.current;
@@ -312,7 +332,7 @@ export function App() {
         return;
       }
       const applied = appliedSeedOf(payload, seed);
-      pathCache.set(pathCacheKey(a, b, "random", applied), payload);
+      pathCache.set(pathCacheKey(a, b, "random", applied, pathShowKey), payload);
       setPathPayload(payload);
       setPathError(null);
       setPathLoading(false);
@@ -363,11 +383,13 @@ export function App() {
         [readyA, readyB].map(({ type, id }) => ({ type, id })),
         kind,
         seed,
+        undefined,
+        pathShow,
       )
       .then((payload) => {
         if (cancelled) return;
         const applied = appliedSeedOf(payload, seed);
-        pathCache.set(pathCacheKey(readyA, readyB, kind, applied), payload);
+        pathCache.set(pathCacheKey(readyA, readyB, kind, applied, pathShowKey), payload);
         setPathPayload(payload);
         setPathLoading(false);
         rememberPath(payload, readyA, readyB, kind, seed);
@@ -534,7 +556,8 @@ export function App() {
             },
           ];
 
-  const pathGraph: GraphPayload | null = pathPayload ? { nodes: pathPayload.nodes, links: pathPayload.links } : null;
+  const pathGraph: GraphPayload | null =
+    pathPayload && pathPayload.nodes.length > 0 ? { nodes: pathPayload.nodes, links: pathPayload.links } : stopsGraph(stops);
   const pathProblem = pathProblemTitle(pathError);
   const pathWaiting = stops.some((stop) => stop == null);
   const pathMissing = pathPayload != null && (pathPayload.shortestHops == null || pathPayload.nodes.length === 0);
@@ -545,7 +568,7 @@ export function App() {
       : pathLoading
         ? "Searching the catalog"
         : pathMissing
-          ? `No catalog path within ${pathPayload.limit} hops.`
+          ? `No path found within ${pathPayload.limit} hops.`
           : "Pick two entities to find a path from A to B.");
 
   return (
@@ -607,6 +630,7 @@ export function App() {
               seeds={seeds}
               mode={exploreMode}
               rows={rows}
+              graph={graph}
               error={exploreError}
               loading={exploreLoading}
               onRemoveSeed={removeSeed}

@@ -3,6 +3,7 @@ import { asNumber, asString, asStrings, withSession } from "../shared/db.js";
 import type { EntityDetail, EntitySummary, EntityType, ExploreMode, IssuedLabel, RelatedRow, ReleaseEdition, SearchHit, Seed } from "../shared/types.js";
 import { aboutFromDiscogs } from "./discogsText.js";
 import { neoLabel, parseJson } from "./cypher.js";
+import { IDENTITY_CAP } from "../shared/constants.js";
 import { catalogScore, orderConnectionReleases, releaseTieScore, type TieRole } from "./rank.js";
 import {
   catalogLine,
@@ -101,7 +102,8 @@ export async function resolveSeed(seed: Seed): Promise<Seed> {
 
 export async function relatedDetailed(seeds: Seed[], target: EntityType, limit = 25): Promise<DetailedRow[]> {
   seeds = uniqueSeeds(await Promise.all(seeds.map(resolveSeed)));
-  const excluded = await excludedKeys(seeds, true);
+  // The seed stays out of its own list. An alias or membership stays in and scores only through the catalog.
+  const excluded = await excludedKeys(seeds);
   const drop = exclusionsFor(seeds);
   const tagged: TaggedHit[] = [];
   for (const seed of seeds) {
@@ -121,7 +123,7 @@ export async function relatedDetailed(seeds: Seed[], target: EntityType, limit =
 export async function exploreRows(seeds: Seed[], mode: ExploreMode, limit = 25, target?: EntityType): Promise<RelatedRow[]> {
   seeds = uniqueSeeds(await Promise.all(seeds.map(resolveSeed)));
   if (seeds.length === 0) return [];
-  const excluded = await excludedKeys(seeds, mode === "related");
+  const excluded = await excludedKeys(seeds);
   if (mode === "related") {
     const chosen = target && seeds.some((seed) => seed.type === target) ? target : seeds[0]!.type;
     return (await relatedDetailed(seeds, chosen, limit)).map(withoutGraphFields);
@@ -155,17 +157,37 @@ async function connectionHits(seed: Seed, limit: number, excluded: Set<string>):
   const seedName = await lookupName(seed);
   const targets: EntityType[] =
     seed.type === "artist" ? ["label", "release"] : seed.type === "label" ? ["artist", "release"] : ["artist", "label"];
-  const [groups, aliases] = await Promise.all([
+  const [groups, aliases, members] = await Promise.all([
     Promise.all(targets.map((target) => walk(seed, seedName, target, limit))),
     seed.type === "artist" ? artistAliasHits(seed.id, seedName) : Promise.resolve([]),
+    seed.type === "artist" ? artistMemberHits(seed.id, seedName) : Promise.resolve([]),
   ]);
-  const listed = new Set(aliases.map((alias) => `artist:${alias.id}`));
+  const identity = mergeIdentityHits(aliases, members);
+  const listed = new Set(identity.map((hit) => `artist:${hit.id}`));
   const visible = (hit: Hit) => !excluded.has(`${hit.type}:${hit.id}`);
   const rest = orderConnections(
     seed.type,
     groups.flat().filter((hit) => visible(hit) && !listed.has(`${hit.type}:${hit.id}`)),
   );
-  return [...aliases.filter(visible), ...rest].slice(0, limit);
+  return [...identity.filter(visible), ...rest].slice(0, limit);
+}
+
+function mergeIdentityHits(aliases: Hit[], members: Hit[]): Hit[] {
+  const byId = new Map<number, Hit>();
+  for (const hit of [...aliases, ...members]) {
+    const existing = byId.get(hit.id);
+    if (!existing) {
+      byId.set(hit.id, hit);
+      continue;
+    }
+    const identity = [...(existing.reason.identity ?? [])];
+    for (const kind of hit.reason.identity ?? []) {
+      if (!identity.includes(kind)) identity.push(kind);
+    }
+    const direct = [existing.reason.direct, hit.reason.direct].filter((line): line is string => line != null && line.length > 0);
+    existing.reason = { ...existing.reason, identity, direct: direct.join(". ") };
+  }
+  return [...byId.values()];
 }
 
 function orderConnections(seedType: EntityType, hits: Hit[]): Hit[] {
@@ -236,6 +258,7 @@ function rowsFromTagged(tagged: TaggedHit[], limit: number, order: "score" | "se
         .slice(0, 6),
       sharedReleases: uniqueReleases(row.sharedReleases),
       partials: row.partials.filter((partial) => partial.score > 0),
+      ...rowFlags(row.inputs),
     };
   });
   if (order === "score") {
@@ -340,14 +363,13 @@ async function similarLabels(id: number, seedName: string, excludedArtistIds: nu
 }
 
 async function similarArtists(id: number, seedName: string, excludedLabelIds: number[] = []): Promise<Hit[]> {
-  const aliasIds = (await artistAliases(id)).map((alias) => alias.id);
   const labels = await run(
     `MATCH (seed:Artist {discogsId: $id})-[c:PRIMARY_ON|APPEARS_ON]->(r:Release)<-[:ISSUED]-(l:Label)
      WHERE coalesce(l.denied, false) = false AND NOT l.discogsId IN $excludedLabelIds
      WITH seed, l, count(DISTINCT CASE WHEN c:PRIMARY_ON THEN r END) AS seedPrimary
      WITH seed, l, seedPrimary > 0 AS seedHasPrimary
      MATCH (other:Artist)-[c2:PRIMARY_ON|APPEARS_ON]->(r2:Release)<-[:ISSUED]-(l)
-     WHERE other <> seed AND NOT other.discogsId IN $aliasIds AND coalesce(other.bridge, false) = false
+     WHERE other <> seed AND coalesce(other.bridge, false) = false
      WITH other, l, seedHasPrimary,
           count(DISTINCT CASE WHEN c2:PRIMARY_ON THEN r2 END) AS otherPrimary,
           count(DISTINCT r2) AS masters
@@ -361,11 +383,11 @@ async function similarArtists(id: number, seedName: string, excludedLabelIds: nu
             sum(CASE WHEN points < 1.0 THEN 1 ELSE 0 END) AS appearLabels
      ORDER BY score DESC
      LIMIT 80`,
-    { id, aliasIds, excludedLabelIds },
+    { id, excludedLabelIds },
   );
   const sharedReleases = await run(
     `MATCH (seed:Artist {discogsId: $id})-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)<-[c2:PRIMARY_ON|APPEARS_ON|REMIXED]-(other:Artist)
-     WHERE other <> seed AND NOT other.discogsId IN $aliasIds AND coalesce(other.bridge, false) = false
+     WHERE other <> seed AND coalesce(other.bridge, false) = false
      WITH other, r,
           max(CASE WHEN (c:REMIXED AND c.role = 'Remix') OR (c2:REMIXED AND c2.role = 'Remix') THEN 1 ELSE 0 END) AS remix
      OPTIONAL MATCH (l:Label)-[:ISSUED]->(r)
@@ -376,7 +398,7 @@ async function similarArtists(id: number, seedName: string, excludedLabelIds: nu
             releases, toFloat(size(releases)) * 2.0 AS score
      ORDER BY score DESC
      LIMIT 80`,
-    { id, aliasIds },
+    { id },
   );
 
   const hits = new Map<number, Hit>();
@@ -418,7 +440,10 @@ async function similarArtists(id: number, seedName: string, excludedLabelIds: nu
       hits.set(hit.id, hit);
     }
   }
-  return [...hits.values()];
+  const found = [...hits.values()];
+  // An alias or a membership is named on the row. It does not change the score.
+  await markIdentity(id, found);
+  return found;
 }
 
 // Points: shared label 2, shared primary artist 4, shared track or remix artist 1 (cap 3),
@@ -837,6 +862,7 @@ async function sharedConnectionReleases(seeds: Seed[], excluded: Set<string>): P
       reason,
       reasons,
       scoreNote,
+      ...viaFlag(release.ties.map((tie) => tie.role)),
       thumbUrl: release.thumbUrl,
       year: release.year,
       country: release.country,
@@ -1122,14 +1148,8 @@ export function uniqueSeeds(seeds: Seed[]): Seed[] {
   return unique;
 }
 
-async function excludedKeys(seeds: Seed[], includeAliases: boolean): Promise<Set<string>> {
-  const excluded = new Set(seeds.map((seed) => `${seed.type}:${seed.id}`));
-  if (!includeAliases) return excluded;
-  const lists = await Promise.all(seeds.filter((seed) => seed.type === "artist").map((seed) => artistAliases(seed.id)));
-  for (const aliases of lists) {
-    for (const alias of aliases) excluded.add(`artist:${alias.id}`);
-  }
-  return excluded;
+async function excludedKeys(seeds: Seed[]): Promise<Set<string>> {
+  return new Set(seeds.map((seed) => `${seed.type}:${seed.id}`));
 }
 
 function catalogNumber(value: string | null): string | null {
@@ -1170,17 +1190,116 @@ async function artistAliases(id: number): Promise<Array<{ id: number; name: stri
 }
 
 async function artistAliasHits(id: number, seedName: string): Promise<Hit[]> {
-  const aliases = await artistAliases(id);
-  return aliases.map((alias) => ({
-    type: "artist",
-    id: alias.id,
-    name: alias.name,
+  const records = await run(
+    `MATCH (seed:Artist {discogsId: $id})-[:ALIAS_OF]-(alias:Artist)
+     WHERE alias <> seed
+     WITH DISTINCT alias
+     OPTIONAL MATCH (alias)-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)
+     WITH alias, count(DISTINCT r) AS releases
+     RETURN alias.discogsId AS id, alias.name AS name, alias.thumbUrl AS thumbUrl
+     ORDER BY releases DESC, alias.name
+     LIMIT ${IDENTITY_CAP}`,
+    { id },
+  );
+  return records.map((record) => ({
+    type: "artist" as const,
+    id: num(record, "id"),
+    name: String(record.get("name")),
     score: 0,
-    thumbUrl: alias.thumbUrl,
+    thumbUrl: asString(record.get("thumbUrl")),
     ...EMPTY_CARD,
-    reason: { seedName, direct: `Alias of ${seedName}` },
+    reason: { seedName, direct: `Alias of ${seedName}`, identity: ["alias" as const] },
     bridges: [],
   }));
+}
+
+async function artistMemberHits(id: number, seedName: string): Promise<Hit[]> {
+  const records = await run(
+    `MATCH (seed:Artist {discogsId: $id})-[rel:MEMBER_OF]-(other:Artist)
+     WHERE other <> seed AND coalesce(other.bridge, false) = false
+     WITH other,
+          max(CASE WHEN startNode(rel) = other THEN 1 ELSE 0 END) AS memberOfSeed,
+          max(CASE WHEN startNode(rel) = seed THEN 1 ELSE 0 END) AS seedIsMember
+     OPTIONAL MATCH (other)-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)
+     WITH other, memberOfSeed, seedIsMember, count(DISTINCT r) AS releases
+     RETURN other.discogsId AS id, other.name AS name, other.thumbUrl AS thumbUrl, memberOfSeed, seedIsMember
+     ORDER BY releases DESC, other.name
+     LIMIT ${IDENTITY_CAP}`,
+    { id },
+  );
+  return records.map((record) => {
+    const identity: Array<"member" | "group"> = [];
+    if (num(record, "memberOfSeed") > 0) identity.push("member");
+    if (num(record, "seedIsMember") > 0) identity.push("group");
+    if (identity.length === 0) identity.push("member");
+    const direct = identity.map((kind) => (kind === "member" ? `Member of ${seedName}` : `${seedName} is a member`)).join(". ");
+    return {
+      type: "artist" as const,
+      id: num(record, "id"),
+      name: String(record.get("name")),
+      score: 0,
+      thumbUrl: asString(record.get("thumbUrl")),
+      ...EMPTY_CARD,
+      reason: { seedName, direct, identity },
+      bridges: [],
+    };
+  });
+}
+
+async function markIdentity(seedId: number, hits: Hit[]): Promise<void> {
+  const ids = hits.filter((hit) => hit.type === "artist").map((hit) => hit.id);
+  if (ids.length === 0) return;
+  const records = await run(
+    `UNWIND $ids AS id
+     MATCH (other:Artist {discogsId: id})
+     RETURN id,
+            EXISTS { MATCH (:Artist {discogsId: $seedId})-[:ALIAS_OF]-(other) } AS alias,
+            EXISTS { MATCH (other)-[:MEMBER_OF]->(:Artist {discogsId: $seedId}) } AS member,
+            EXISTS { MATCH (:Artist {discogsId: $seedId})-[:MEMBER_OF]->(other) } AS group`,
+    { ids, seedId },
+  );
+  const flags = new Map<number, Array<"alias" | "member" | "group">>();
+  for (const record of records) {
+    const identity: Array<"alias" | "member" | "group"> = [];
+    if (record.get("alias") === true) identity.push("alias");
+    if (record.get("member") === true) identity.push("member");
+    if (record.get("group") === true) identity.push("group");
+    if (identity.length > 0) flags.set(num(record, "id"), identity);
+  }
+  for (const hit of hits) {
+    const identity = flags.get(hit.id);
+    if (identity) hit.reason.identity = identity;
+  }
+}
+
+function rowFlags(inputs: ReasonInput[]): Pick<RelatedRow, "link" | "via"> {
+  const scored = inputs.filter((input) => input.score != null);
+  const roles = scored.flatMap((input) => (input.score?.kind === "role" ? [input.score.role] : []));
+  const onlyCredit = scored.length > 0 && roles.length === scored.length;
+  return { ...linkFlag(inputs), ...(onlyCredit ? viaFlag(roles) : {}) };
+}
+
+function linkFlag(inputs: ReasonInput[]): Pick<RelatedRow, "link"> {
+  let alias = false;
+  let member = false;
+  for (const input of inputs) {
+    if (input.identity?.includes("alias")) alias = true;
+    if (input.identity?.includes("member") || input.identity?.includes("group")) member = true;
+  }
+  if (alias && member) return { link: "both" };
+  if (alias) return { link: "alias" };
+  if (member) return { link: "member" };
+  return {};
+}
+
+function viaFlag(roles: TieRole[]): Pick<RelatedRow, "via"> {
+  if (roles.length === 0 || roles.some((role) => role === "primary" || role === "issued")) return {};
+  const compilation = roles.some((role) => role === "appearance");
+  const remix = roles.some((role) => role === "remix");
+  if (compilation && remix) return { via: "remix-compilation" };
+  if (compilation) return { via: "compilation" };
+  if (remix) return { via: "remix" };
+  return {};
 }
 
 const SUMMARY_CAP = 32;

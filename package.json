@@ -7,7 +7,7 @@
     "explore": "tsx server/explore.ts",
     "dev:api": "tsx server/index.ts",
     "dev:web": "pnpm --filter web dev",
-    "test": "tsx --test \"ingest/**/*.test.ts\" \"server/**/*.test.ts\" \"shared/**/*.test.ts\"",
+    "test": "tsx --test \"ingest/**/*.test.ts\" \"server/**/*.test.ts\" \"shared/**/*.test.ts\" \"web/src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p web/tsconfig.json"
   },
   "dependencies": {

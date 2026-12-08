@@ -23,6 +23,38 @@ test("formatReasons leads with a sublabel and the heaviest shared artists", () =
   assert.equal(labels.scoreNote, "");
 });
 
+test("formatReasons names an alias on the row and leaves it out of the score", () => {
+  const row = formatReasons([
+    {
+      seedName: "Rhyw",
+      identity: ["alias"],
+      sharedReleases: [{ id: 1, title: "Club", remix: false }],
+      score: { kind: "catalog", primaryLabels: 0, appearLabels: 0, sharedReleases: 1 },
+    },
+  ]);
+  assert.equal(row.reason, 'Alias of Rhyw. Together on "Club".');
+  assert.equal(
+    row.scoreNote,
+    "Calculated from shared catalogue:\nA primary label counts 1, any other shared label 0.25, and a shared release 2.\n\n2 = 1 release × 2.",
+  );
+});
+
+test("formatReasons names a group on the row and leaves it out of the score", () => {
+  const row = formatReasons([
+    {
+      seedName: "Rhyw",
+      identity: ["group"],
+      sharedLabels: [{ id: 1, name: "Workshop", weight: 1 }],
+      score: { kind: "catalog", primaryLabels: 1, appearLabels: 0, sharedReleases: 0 },
+    },
+  ]);
+  assert.equal(row.reason, "Rhyw is a member. 1 shared label: Workshop.");
+  assert.equal(
+    row.scoreNote,
+    "Calculated from shared catalogue:\nA primary label counts 1, any other shared label 0.25, and a shared release 2.\n\n1 = 1 primary × 1.",
+  );
+});
+
 test("formatReasons names shared labels and a release an artist appears on", () => {
   const artists = formatReasons([
     {

@@ -42,6 +42,8 @@ export type ReasonInput = {
   sharedStyles?: string[];
   direct?: string;
   score?: ScoreInput;
+  /** Named on the row. Left out of the score. */
+  identity?: Array<"alias" | "member" | "group">;
 };
 
 const CATALOG = "Calculated from shared catalogue:\nA primary label counts 1, any other shared label 0.25, and a shared release 2.";
@@ -73,6 +75,10 @@ export function formatReasons(pieces: ReasonInput[]): { reason: string; reasons:
 }
 
 export function formatScoreNote(pieces: Pick<ReasonInput, "seedName" | "score">[]): string {
+  return scoreBody(pieces);
+}
+
+function scoreBody(pieces: Pick<ReasonInput, "seedName" | "score">[]): string {
   const scored = pieces.filter((piece): piece is { seedName: string; score: ScoreInput } => piece.score != null);
   if (scored.length === 0) return "";
   const kind = scored[0].score.kind;
@@ -262,6 +268,9 @@ export function creditSentence(roles: string[], compilation: boolean): string {
 function textOf(piece: ReasonInput): string {
   if (piece.direct) return finish(piece.direct);
   const sentences: string[] = [];
+  if (piece.identity?.includes("alias")) sentences.push(`Alias of ${piece.seedName}.`);
+  if (piece.identity?.includes("member")) sentences.push(`Member of ${piece.seedName}.`);
+  if (piece.identity?.includes("group")) sentences.push(`${piece.seedName} is a member.`);
   if (piece.sublabel?.relation === "sublabel") sentences.push(`Sublabel of ${piece.sublabel.otherName}.`);
   if (piece.sublabel?.relation === "parent") sentences.push(`Parent label of ${piece.sublabel.otherName}.`);
   if (piece.sharedArtists && piece.sharedArtists.length > 0) {

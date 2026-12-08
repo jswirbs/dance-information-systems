@@ -6,7 +6,10 @@ import { api } from "./api";
 import { PlayToggle } from "./PlayToggle";
 import { warmupYouTube } from "./PathPlayer";
 import { PATH_SOURCE, usePlayback, type Playable } from "./player";
+import { usePref } from "./prefs";
 import { SearchSuggest } from "./SearchSuggest";
+import { LimitNote } from "./LimitNote";
+import { DEFAULT_SHOW, SHOW_PREF, parseShow, serializeShow, showLimited } from "./showGraph";
 import { Ellipsis } from "./ellipsis";
 import { OverflowInput, useOverflowTitle } from "./tooltip";
 import { ScrollList, Thumb } from "./ui";
@@ -48,7 +51,8 @@ export function PathPanel({
   const [searchedQuery, setSearchedQuery] = useState<string | null>(null);
   const inputs = useRef<Array<HTMLInputElement | null>>([]);
   const ready = stops.every((stop) => stop != null);
-  const empty = emptyCopy(stops, payload, error, loading);
+  const [show] = usePref(SHOW_PREF, DEFAULT_SHOW, parseShow, serializeShow);
+  const empty = emptyCopy(stops, payload, error, loading, showLimited(show));
   const rows = payload?.rows ?? [];
   const tracks = payload?.tracks ?? [];
   const thumbs = new Map(rows.filter((row) => row.type === "release").map((row) => [row.id, row.thumbUrl]));
@@ -255,14 +259,16 @@ export function PathPanel({
         <>
           <hr className="path-rule" />
           <section className="path-playlist">
-            <h2>{stops[0] && stops[1] ? `Playlist from ${stops[0].name || "…"} to ${stops[1].name || "…"}` : "Playlist"}</h2>
+            {!empty && (
+              <h2>{stops[0] && stops[1] ? `Playlist from ${stops[0].name || "…"} to ${stops[1].name || "…"}` : "Playlist"}</h2>
+            )}
             {empty ? (
               <div className={`path-empty${empty.tone === "plain" ? "" : " loading-note"}`}>
                 <p>
                   {empty.title}
                   {empty.tone === "loading" ? <Ellipsis /> : null}
                 </p>
-                {empty.detail && <p className="path-empty-detail">{empty.detail}</p>}
+                {empty.limit && <LimitNote />}
               </div>
             ) : tracks.length === 0 ? (
               <div className="path-empty">
@@ -410,15 +416,16 @@ function emptyCopy(
   payload: PathPayload | null,
   error: string | null,
   loading: boolean,
-): { title: string; detail?: string; tone: "plain" | "loading" | "error" } | null {
+  limited: boolean,
+): { title: string; limit?: boolean; tone: "plain" | "loading" | "error" } | null {
   const problem = pathProblemTitle(error);
   if (problem) return { title: problem, tone: "error" };
   if (stops.some((stop) => stop == null)) return { title: "Pick two entities to find a path from A to B.", tone: "plain" };
   if (loading) return { title: "Searching the catalog", tone: "loading" };
   if (payload && (payload.shortestHops == null || payload.nodes.length === 0)) {
     return {
-      title: `No catalog path within ${payload.limit ?? PATH_MAX_HOPS} hops.`,
-      detail: `They may still be connected by a longer chain; this mode only searches up to ${payload.limit ?? PATH_MAX_HOPS}.`,
+      title: `No path found within ${payload.limit ?? PATH_MAX_HOPS} hops.`,
+      limit: limited,
       tone: "error",
     };
   }

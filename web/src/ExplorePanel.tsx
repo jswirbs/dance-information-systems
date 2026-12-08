@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
-import type { EntityType, ExploreMode, RelatedRow, SearchHit } from "../../shared/types";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { EntityType, ExploreMode, GraphPayload, RelatedRow, SearchHit } from "../../shared/types";
 import { Ellipsis } from "./ellipsis";
 import { NodeContextMenu, placeNodeMenu, type NodeMenuState } from "./nodeMenu";
+import { usePref } from "./prefs";
+import { LimitNote } from "./LimitNote";
+import { DEFAULT_SHOW, SHOW_PREF, keepRow, parseShow, serializeShow, showGraph, showLimited } from "./showGraph";
 import { HoverTip, useDelayedTip, useOverflowTitle } from "./tooltip";
 import { ScrollList, Thumb } from "./ui";
 
@@ -9,6 +12,7 @@ export function ExplorePanel({
   seeds,
   mode,
   rows,
+  graph = null,
   error,
   loading,
   onRemoveSeed,
@@ -25,6 +29,7 @@ export function ExplorePanel({
   seeds: SearchHit[];
   mode: ExploreMode;
   rows: RelatedRow[];
+  graph?: GraphPayload | null;
   error: string | null;
   loading: boolean;
   onRemoveSeed: (seed: SearchHit) => void;
@@ -39,6 +44,11 @@ export function ExplorePanel({
   onStartPath?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
 }) {
   const [menu, setMenu] = useState<NodeMenuState | null>(null);
+  const [show] = usePref(SHOW_PREF, DEFAULT_SHOW, parseShow, serializeShow);
+  const listed = useMemo(() => {
+    const shown = graph ? new Set(showGraph(graph, show).nodes.map((node) => node.id)) : null;
+    return rows.filter((row) => keepRow(row, graph, shown, show));
+  }, [rows, graph, show]);
   const closeMenu = useCallback(() => setMenu(null), []);
   useEffect(() => () => onHighlight?.(null), [onHighlight]);
   const showRelated = seeds.length > 0 || rows.length > 0;
@@ -120,8 +130,14 @@ export function ExplorePanel({
               <Ellipsis />
             </p>
           )}
-          {rows.length > 0 && (
-            <ScrollList count={rows.length}>
+          {!loading && !error && listed.length === 0 && (
+            <div className="path-empty loading-note">
+              <p>No nodes to show.</p>
+              {showLimited(show) && <LimitNote />}
+            </div>
+          )}
+          {listed.length > 0 && (
+            <ScrollList count={listed.length}>
               <ul
                 className="rows related-rows"
                 onPointerOver={(event) => {
@@ -134,7 +150,7 @@ export function ExplorePanel({
                   onHighlight?.(null);
                 }}
               >
-                {rows.map((row) => (
+                {listed.map((row) => (
                   <li
                     key={`${row.type}:${row.id}`}
                     data-graph-id={`${row.type}:${row.id}`}

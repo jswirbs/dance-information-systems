@@ -17,6 +17,58 @@ import { joinWalks, type Walk } from "./walkJoin.js";
 
 const RELS = "ISSUED|PRIMARY_ON|APPEARS_ON|REMIXED|ALIAS_OF|SUBLABEL_OF|MEMBER_OF";
 
+export type PathAllow = {
+  artist: boolean;
+  label: boolean;
+  release: boolean;
+  alias: boolean;
+  member: boolean;
+  sublabel: boolean;
+  remix: boolean;
+  compilation: boolean;
+};
+
+export const PATH_ALLOW_ALL: PathAllow = {
+  artist: true,
+  label: true,
+  release: true,
+  alias: true,
+  member: true,
+  sublabel: true,
+  remix: true,
+  compilation: true,
+};
+
+/** Missing keys stay allowed. An explicit false is the only way to close a hop. */
+export function pathAllowFrom(value: unknown): PathAllow {
+  const allow = { ...PATH_ALLOW_ALL };
+  if (!value || typeof value !== "object") return allow;
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(allow) as (keyof PathAllow)[]) {
+    if (record[key] === false) allow[key] = false;
+  }
+  return allow;
+}
+
+/** Edge filters apply on the hop into a stop. Node filters leave every stop in place. */
+export function neighborAllowed(
+  kind: GraphLinkKind,
+  to: { type: EntityType; id: number; compilation?: boolean },
+  stops: Set<string>,
+  allow: PathAllow,
+): boolean {
+  if (kind === "REMIXED" && !allow.remix) return false;
+  if (kind === "ALIAS_OF" && !allow.alias) return false;
+  if (kind === "MEMBER_OF" && !allow.member) return false;
+  if (kind === "SUBLABEL_OF" && !allow.sublabel) return false;
+  if (stops.has(`${to.type}:${to.id}`)) return true;
+  if (to.type === "artist" && !allow.artist) return false;
+  if (to.type === "label" && !allow.label) return false;
+  if (to.type === "release" && !allow.release) return false;
+  if (to.compilation && !allow.compilation) return false;
+  return true;
+}
+
 export class PathRequestError extends Error {
   constructor(
     readonly code: "same_artist" | "same_label" | "same_release" | "need_stops",
@@ -43,6 +95,7 @@ type WalkNode = {
   country: string | null;
   genres: string[];
   styles: string[];
+  compilation?: boolean;
 };
 
 type CatalogWalk = Walk<WalkNode>;
@@ -54,7 +107,13 @@ const RANDOM_ATTEMPTS = 4;
  * Shortest catalog walk between the stops, or a longer walk in a corridor around it.
  * Row `score` is the 1-based position along the walk.
  */
-export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now(), avoid?: string): Promise<PathPayload> {
+export async function catalogPath(
+  stops: Seed[],
+  kind: PathKind,
+  seed = Date.now(),
+  avoid?: string,
+  allow: PathAllow = PATH_ALLOW_ALL,
+): Promise<PathPayload> {
   if (stops.length < 2) throw new PathRequestError("need_stops", "at least two stops are required");
   stops = await Promise.all(stops.map(resolveSeed));
   for (let i = 0; i < stops.length; i += 1) {
@@ -69,7 +128,7 @@ export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now
   const empty = emptyPath(seed);
   const shortestSegments: CatalogWalk[] = [];
   for (let i = 0; i < stops.length - 1; i += 1) {
-    const pair = await shortestPair(stops[i]!, stops[i + 1]!);
+    const pair = await shortestPair(stops[i]!, stops[i + 1]!, allow);
     if (!pair) return empty;
     shortestSegments.push(pair);
   }
@@ -85,7 +144,7 @@ export async function catalogPath(stops: Seed[], kind: PathKind, seed = Date.now
     const chosen: CatalogWalk[] = [];
     let fellBack = false;
     for (let i = 0; i < shortestSegments.length; i += 1) {
-      const randomized = await randomizePair(shortestSegments[i]!, trySeed + i * 997);
+      const randomized = await randomizePair(shortestSegments[i]!, trySeed + i * 997, allow);
       chosen.push(randomized.walk);
       if (randomized.fallback) fellBack = true;
     }
@@ -116,10 +175,10 @@ function emptyPath(appliedSeed: number): PathPayload {
   return { hops: null, shortestHops: null, limit: PATH_MAX_HOPS, nodes: [], links: [], rows: [], tracks: [], appliedSeed };
 }
 
-async function shortestPair(from: Seed, to: Seed): Promise<CatalogWalk | null> {
+async function shortestPair(from: Seed, to: Seed, allow: PathAllow): Promise<CatalogWalk | null> {
   const [starts, ends] = await Promise.all([describeIds(from.type, [from.id]), describeIds(to.type, [to.id])]);
   if (starts.length === 0 || ends.length === 0) return null;
-  return bidirectionalShortest(starts, ends);
+  return bidirectionalShortest(starts, ends, allow);
 }
 
 type SearchSide = {
@@ -175,27 +234,36 @@ export function traceMeet(
   return [...left, ...right];
 }
 
-async function bidirectionalShortest(starts: WalkNode[], ends: WalkNode[]): Promise<CatalogWalk | null> {
+async function bidirectionalShortest(starts: WalkNode[], ends: WalkNode[], allow: PathAllow): Promise<CatalogWalk | null> {
   const start = searchSide(starts);
   const goal = searchSide(ends);
+  const stopKeys = new Set([...starts, ...ends].map(keyOf));
   for (const key of start.depth.keys()) if (goal.depth.has(key)) return null;
   while (start.frontier.length > 0 || goal.frontier.length > 0) {
     const fromStart = goal.frontier.length === 0 || (start.frontier.length > 0 && start.frontier.length <= goal.frontier.length);
     const side = fromStart ? start : goal;
     const other = fromStart ? goal : start;
     const layer = side.frontier.splice(0, side.frontier.length);
-    const found = await expandLayer(layer, side, other, fromStart);
+    const found = await expandLayer(layer, side, other, fromStart, allow, stopKeys);
     if (found) return found;
   }
   return null;
 }
 
-async function expandLayer(layer: string[], side: SearchSide, other: SearchSide, fromStart: boolean): Promise<CatalogWalk | null> {
+async function expandLayer(
+  layer: string[],
+  side: SearchSide,
+  other: SearchSide,
+  fromStart: boolean,
+  allow: PathAllow,
+  stopKeys: Set<string>,
+): Promise<CatalogWalk | null> {
   const incoming = new Map<string, SearchEdge>();
   for (let offset = 0; offset < layer.length; offset += 400) {
     const rows = await searchNeighbors(layer.slice(offset, offset + 400));
     for (const row of rows) {
       if (!side.depth.has(row.from)) continue;
+      if (!neighborAllowed(row.kind, row.to, stopKeys, allow)) continue;
       const toKey = keyOf(row.to);
       if (side.depth.has(toKey)) continue;
       const current = incoming.get(toKey);
@@ -266,11 +334,17 @@ function walkFromSearch(
   return { nodes, links };
 }
 
-function nodeFrom(type: EntityType, id: number, record: { get(key: string): unknown }): WalkNode {
+function recordFlag(record: { get(key: string): unknown; has?(key: string): boolean }, key: string): boolean {
+  if (typeof record.has === "function" && !record.has(key)) return false;
+  return record.get(key) === true;
+}
+
+function nodeFrom(type: EntityType, id: number, record: { get(key: string): unknown; has?(key: string): boolean }): WalkNode {
   return {
     type,
     id,
     name: asString(record.get("name")) ?? "",
+    compilation: recordFlag(record, "compilation"),
     thumbUrl: asString(record.get("thumbUrl")),
     year: asNumber(record.get("year")),
     country: asString(record.get("country")),
@@ -313,6 +387,7 @@ async function searchNeighbors(keys: string[]): Promise<SearchEdge[]> {
               labels(m) AS labels, m.discogsId AS id, coalesce(m.name, m.title, "") AS name,
               m.thumbUrl AS thumbUrl, m.year AS year, m.country AS country, m.genres AS genres, m.styles AS styles,
               coalesce(m.bridge, false) AS bridge, coalesce(m.denied, false) AS denied,
+              coalesce(m.compilation, false) AS compilation,
               type(rel) AS kind, startNode(rel).discogsId AS startId`,
       { ids },
       { timeout: 20_000 },
@@ -354,14 +429,14 @@ type SeenEdge = { fromKey: string; to: WalkNode; kind: GraphLinkKind; startId: n
 // the end inside that corridor. The walk prefers steps that get closer, takes
 // a sideways or outward step often enough to leave the geodesic, and boosts
 // releases so the playlist has tracks.
-async function randomizePair(shortest: CatalogWalk, seed: number): Promise<{ walk: CatalogWalk; fallback: boolean }> {
+async function randomizePair(shortest: CatalogWalk, seed: number, allow: PathAllow): Promise<{ walk: CatalogWalk; fallback: boolean }> {
   const n = shortest.links.length;
   const start = shortest.nodes[0];
   const end = shortest.nodes[shortest.nodes.length - 1];
   if (!start || !end || n < 1) return { walk: shortest, fallback: true };
   const hMax = Math.max(PATH_RANDOM_MIN, 2 * n);
   const random = mulberry32(seed >>> 0);
-  const corridor = await loadCorridor(shortest, random);
+  const corridor = await loadCorridor(shortest, random, allow);
   const keys = biasedWalk(corridor, keyOf(start), keyOf(end), n, hMax, random);
   if (!keys) return { walk: shortest, fallback: true };
   const nodes: WalkNode[] = [];
@@ -379,13 +454,14 @@ async function randomizePair(shortest: CatalogWalk, seed: number): Promise<{ wal
   return { walk: { nodes, links }, fallback: false };
 }
 
-async function loadCorridor(shortest: CatalogWalk, random: () => number): Promise<Corridor> {
+async function loadCorridor(shortest: CatalogWalk, random: () => number, allow: PathAllow): Promise<Corridor> {
   const corridor: Corridor = { nodes: new Map(), adj: new Map() };
   for (const node of shortest.nodes) corridor.nodes.set(keyOf(node), node);
   for (const link of shortest.links) connect(corridor, link.source, link.target, link.kind, link.startId);
 
   const spineKeys = new Set(shortest.nodes.map(keyOf));
-  const aroundSpine = keptEdges(await neighborPool(shortest.nodes), shortest.nodes, spineKeys, CORRIDOR_KEEP, random);
+  const stopKeys = new Set([keyOf(shortest.nodes[0]!), keyOf(shortest.nodes[shortest.nodes.length - 1]!)]);
+  const aroundSpine = keptEdges(await neighborPool(shortest.nodes, allow, stopKeys), shortest.nodes, spineKeys, CORRIDOR_KEEP, random);
   for (const edge of aroundSpine) {
     const from = corridor.nodes.get(edge.fromKey);
     if (from) connect(corridor, from, edge.to, edge.kind, edge.startId);
@@ -393,7 +469,7 @@ async function loadCorridor(shortest: CatalogWalk, random: () => number): Promis
 
   const hosts = outerHosts(aroundSpine, spineKeys, random);
   const present = new Set(corridor.nodes.keys());
-  const outer = keptEdges(await neighborPool(hosts), hosts, present, OUTER_KEEP, random);
+  const outer = keptEdges(await neighborPool(hosts, allow, stopKeys), hosts, present, OUTER_KEEP, random);
   for (const edge of outer) {
     const from = corridor.nodes.get(edge.fromKey);
     if (from) connect(corridor, from, edge.to, edge.kind, edge.startId);
@@ -401,7 +477,7 @@ async function loadCorridor(shortest: CatalogWalk, random: () => number): Promis
   return corridor;
 }
 
-async function neighborPool(hosts: WalkNode[]): Promise<SeenEdge[]> {
+async function neighborPool(hosts: WalkNode[], allow: PathAllow, stopKeys: Set<string>): Promise<SeenEdge[]> {
   const ids = new Map<EntityType, number[]>();
   for (const host of hosts) {
     const list = ids.get(host.type) ?? [];
@@ -434,6 +510,7 @@ async function neighborPool(hosts: WalkNode[]): Promise<SeenEdge[]> {
                 m.country AS country,
                 m.genres AS genres,
                 m.styles AS styles,
+                coalesce(m.compilation, false) AS compilation,
                 kind,
                 startId`,
         { ids: list },
@@ -451,9 +528,11 @@ async function neighborPool(hosts: WalkNode[]): Promise<SeenEdge[]> {
           country: record.get("country"),
           genres: record.get("genres"),
           styles: record.get("styles"),
+          compilation: record.get("compilation"),
         });
         // A longer walk keeps alias hops already on the shortest path and does not add more.
         if (srcId == null || !kind || !to || kind === "ALIAS_OF") continue;
+        if (!neighborAllowed(kind, to, stopKeys, allow)) continue;
         edges.push({ fromKey: `${type}:${srcId}`, to, kind, startId: asNumber(record.get("startId")) });
       }
     }
@@ -645,6 +724,7 @@ function nodeFromProps(value: unknown): WalkNode | null {
     type,
     id,
     name,
+    compilation: row.compilation === true,
     thumbUrl: asString(row.thumbUrl),
     year: asNumber(row.year),
     country: asString(row.country),

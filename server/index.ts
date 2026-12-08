@@ -6,7 +6,7 @@ import type { EntityType, ExploreMode, PathKind, Seed } from "../shared/types.js
 import { expandAround } from "./expand.js";
 import { graphFor } from "./graph.js";
 import { ensureImage } from "./images.js";
-import { catalogPath, isQueryTimeout, PathRequestError } from "./path.js";
+import { catalogPath, isQueryTimeout, pathAllowFrom, PathRequestError } from "./path.js";
 import { playbackFor } from "./playback.js";
 import { entityDetail, exploreRows, search, summarizeEntities } from "./queries.js";
 import { searchYouTube } from "./youtube.js";
@@ -36,7 +36,7 @@ app.post("/api/path", async (c) => {
   const seed = Number.isFinite(Number(body?.seed)) ? Math.round(Number(body.seed)) : Date.now();
   const avoid = typeof body?.avoid === "string" && body.avoid.length > 0 && body.avoid.length <= 2000 ? body.avoid : undefined;
   try {
-    return c.json(await catalogPath(stops, kind, seed, avoid));
+    return c.json(await catalogPath(stops, kind, seed, avoid, pathAllowFrom(body?.show)));
   } catch (error) {
     if (error instanceof PathRequestError) return c.json({ error: error.code }, 400);
     if (isQueryTimeout(error)) return c.json({ error: "timeout" }, 504);

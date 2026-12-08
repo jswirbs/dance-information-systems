@@ -15,11 +15,12 @@ export type BridgedPiece = {
 
 /**
  * One seed's candidates, already ranked.
- * Aliases, then bridged peers, then releases by year, then direct ends of a release seed.
+ * Aliases, then memberships, then bridged peers, then releases by year, then direct ends of a release seed.
  */
 export type SeedCatalog = {
   seed: CatalogPiece;
   aliases: CatalogPiece[];
+  members: CatalogPiece[];
   bridged: BridgedPiece[];
   releases: CatalogPiece[];
   directs: CatalogPiece[];
@@ -80,6 +81,7 @@ export function packConnections(catalogs: SeedCatalog[], cap: number): GraphNode
 
     const groups: CatalogPiece[][] = [
       ...catalog.aliases.map((alias) => [alias]),
+      ...catalog.members.map((member) => [member]),
       ...catalog.bridged.map((item) => [item.node, item.release]),
       ...catalog.releases.map((release) => [release]),
       ...catalog.directs.map((direct) => [direct]),

@@ -9,7 +9,7 @@ function piece(type: CatalogPiece["type"], id: number, name: string, year: numbe
 }
 
 function catalog(seed: CatalogPiece, extra: Partial<Omit<SeedCatalog, "seed">> = {}): SeedCatalog {
-  return { seed, aliases: [], bridged: [], releases: [], directs: [], ...extra };
+  return { seed, aliases: [], members: [], bridged: [], releases: [], directs: [], ...extra };
 }
 
 function ids(nodes: { id: string }[]): string[] {
@@ -44,6 +44,20 @@ test("aliases come first and a label only enters with its bridge release", () =>
     "release:100",
     "release:101",
   ]);
+});
+
+test("members follow aliases and come before a label", () => {
+  const nodes = packConnections(
+    [
+      catalog(piece("artist", 1, "Rhyw"), {
+        aliases: [piece("artist", 2, "Alex")],
+        members: [piece("artist", 3, "Group")],
+        bridged: [{ node: piece("label", 10, "Label"), release: piece("release", 100, "EP", 2020) }],
+      }),
+    ],
+    5,
+  );
+  assert.deepEqual(ids(nodes), ["artist:1", "artist:2", "artist:3", "label:10", "release:100"]);
 });
 
 test("one spare slot takes the newest release that is not already a bridge", () => {

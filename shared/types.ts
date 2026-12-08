@@ -34,6 +34,10 @@ export type RelatedRow = {
   reason: string;
   reasons: ReasonPiece[];
   scoreNote: string;
+  /** Alias of a seed, a membership with a seed, or both. Not part of the score. */
+  link?: "alias" | "member" | "both";
+  /** A release listed only through a remix credit, a compilation appearance, or both. */
+  via?: "remix" | "compilation" | "remix-compilation";
   thumbUrl: string | null;
   year: number | null;
   country: string | null;
