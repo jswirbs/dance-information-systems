@@ -467,7 +467,7 @@ export function GraphView({
       paletteRef.current = readLivePalette();
       const hover = activeLayout === "path" ? null : hoverRef.current;
       const moving = easeHover(data.nodes, data.links, hover, selectedId, nodeAlpha.current, linkAlpha.current, fadeClock);
-      labelIds.current = activeLayout === "path" ? null : chooseLabels(data.nodes, hover, selectedId, scale, context);
+      labelIds.current = activeLayout === "path" ? null : chooseLabels(data.nodes, data.links, hover, selectedId, scale, context);
       stepAura(aura.current, performance.now());
       const glowMoving = auraBusy(aura.current);
       if (glowMoving !== auraMovingRef.current) {
@@ -495,12 +495,14 @@ export function GraphView({
     (context: CanvasRenderingContext2D, scale: number) => {
       const ids = labelIds.current;
       const hover = hoverRef.current;
+      const highlighted = ids != null && hover ? neighborIds(data.links, hover) : null;
       const labeled = data.nodes.filter((node) => ids == null || ids.has(node.id));
-      // Hovered and selected names paint last, so a must-show label stays on top of another name.
-      labeled.sort((a, b) => labelRank(a, hover, selectedId) - labelRank(b, hover, selectedId));
+      // The hovered name paints above its neighbors, and those above every other name,
+      // so a force-shown label stays readable where names overlap.
+      labeled.sort((a, b) => labelRank(a, hover, selectedId, highlighted) - labelRank(b, hover, selectedId, highlighted));
       for (const node of labeled) drawLabel(node, context, scale, nodeAlpha.current.get(node.id) ?? 1, paletteRef.current.fg);
     },
-    [data.nodes, selectedId],
+    [data.links, data.nodes, selectedId],
   );
 
   useEffect(() => {
@@ -2095,6 +2097,7 @@ function writeStrength(force: LiveForce | undefined, value: Strength | null) {
 
 function chooseLabels(
   nodes: DrawNode[],
+  links: SimLink[],
   hoverId: string | null,
   selectedId: string | null,
   scale: number,
@@ -2105,11 +2108,16 @@ function chooseLabels(
   const pad = 3 / Math.max(scale, 0.01);
   const shown = new Set<string>();
   const boxes: Box[] = [];
-  const ranked = [...nodes].sort((a, b) => labelRank(b, hoverId, selectedId) - labelRank(a, hoverId, selectedId));
+  // Placed highest first. The hovered name takes a slot, then its neighbors, and those
+  // names still hide one another. Everyone outside that set comes after, so a highlighted
+  // name that only collided with an unlit node shows and that other name steps aside.
+  const highlighted = hoverId ? neighborIds(links, hoverId) : null;
+  const ranked = [...nodes].sort(
+    (a, b) => labelRank(b, hoverId, selectedId, highlighted) - labelRank(a, hoverId, selectedId, highlighted),
+  );
   for (const node of ranked) {
     if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) continue;
-    const pinned = node.id === hoverId || node.id === selectedId;
-    const must = pinned || (node.seed && !hoverId);
+    const must = node.id === hoverId || (!hoverId && (node.id === selectedId || node.seed));
     const width = Math.max(context.measureText(node.name).width, node.name.length * fontSize * 0.5);
     const height = fontSize * 1.15;
     const radius = node.seed ? 8 : 5;
@@ -2122,8 +2130,14 @@ function chooseLabels(
   return shown;
 }
 
-function labelRank(node: DrawNode, hoverId: string | null, selectedId: string | null): number {
-  if (node.id === hoverId) return 3;
+function labelRank(
+  node: DrawNode,
+  hoverId: string | null,
+  selectedId: string | null,
+  highlighted: Set<string> | null,
+): number {
+  if (node.id === hoverId) return 4;
+  if (highlighted?.has(node.id)) return 3;
   if (node.id === selectedId) return 2;
   if (node.seed) return 1;
   return 0;
