@@ -2,7 +2,15 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { ReleaseRecord } from "./records.js";
 
-export const BRIDGE_ARTIST_IDS = [194, 355];
+// Discogs filing pages, not people. Various (194) is the compilation artist.
+export const BRIDGE_ARTIST_IDS = [
+  194, // Various
+  355, // Unknown Artist
+  118760, // No Artist
+  8319, // Various Artists
+  20327, // Unknown
+  35584, // Various Artists (3)
+];
 
 const CREDIT_ROLES = ["remix", "producer"];
 
@@ -26,11 +34,17 @@ export function loadFilterConfig(root = process.cwd()): FilterConfig {
   };
 }
 
-export function isDeniedLabel(name: string, config: FilterConfig): boolean {
+/** A denylist prefix matches the whole name, or that name followed by a space or "(". */
+export function isDeniedLabel(name: string, prefixes: readonly string[]): boolean {
   const normalized = name.trim().toLowerCase();
-  return config.deniedPrefixes.some(
+  return prefixes.some(
     (prefix) => normalized === prefix || normalized.startsWith(`${prefix} `) || normalized.startsWith(`${prefix}(`),
   );
+}
+
+/** Cypher boolean for the same rule. `$prefixes` are already lowercase. */
+export function deniedNameCypher(nameExpr: string): string {
+  return `any(prefix IN $prefixes WHERE ${nameExpr} = prefix OR ${nameExpr} STARTS WITH prefix + ' ' OR ${nameExpr} STARTS WITH prefix + '(')`;
 }
 
 /** Keep accepted electronic releases in the style list, plus anything on a seed label. */

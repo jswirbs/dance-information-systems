@@ -316,11 +316,14 @@ export function Detail({
     const parent = record.parent;
     facts.push({
       key: "Parent",
-      value: (
-        <button type="button" className="text-button" onClick={() => onOpen("label", parent.id)}>
-          {parent.name}
-        </button>
-      ),
+      value:
+        parent.id > 0 ? (
+          <button type="button" className="text-button" onClick={() => onOpen("label", parent.id)}>
+            {parent.name}
+          </button>
+        ) : (
+          parent.name
+        ),
     });
   }
   if (artists.length > 0) {

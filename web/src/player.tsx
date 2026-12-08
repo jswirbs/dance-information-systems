@@ -347,7 +347,7 @@ function PlayingTitle({
       {heading.artists.map((artist, index) => (
         <Fragment key={`${artist.id ?? "name"}-${index}`}>
           {index > 0 ? ", " : null}
-          {artist.id != null ? (
+          {artist.id != null && artist.id > 0 ? (
             <button type="button" className="text-button" onClick={() => onOpen("artist", artist.id!)}>
               {artist.label}
             </button>

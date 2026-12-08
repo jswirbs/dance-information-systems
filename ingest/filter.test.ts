@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ReleaseRecord } from "./records.js";
-import { creditRole, keepRelease, yearFrom, type FilterConfig } from "./filter.js";
+import { creditRole, deniedNameCypher, isDeniedLabel, keepRelease, yearFrom, type FilterConfig } from "./filter.js";
 
 const config: FilterConfig = {
   styles: new Set(["house", "techno"]),
@@ -49,6 +49,19 @@ test("keepRelease keeps styled electronic releases and seed labels", () => {
     true,
   );
   assert.equal(keepRelease(release({ status: "Deleted", genres: ["Electronic"], styles: ["House"] }), config), false);
+});
+
+test("isDeniedLabel matches a prefix exactly or with a following space or parenthesis", () => {
+  const prefixes = ["not on label"];
+  assert.equal(isDeniedLabel("Not On Label", prefixes), true);
+  assert.equal(isDeniedLabel("Not On Label (Priori (2) Self-released)", prefixes), true);
+  assert.equal(isDeniedLabel("Not On Label(Priori)", prefixes), true);
+  assert.equal(isDeniedLabel("No Label", prefixes), false);
+  assert.equal(isDeniedLabel("Not On Labelling", prefixes), false);
+  const clause = deniedNameCypher("toLower(l.name)");
+  assert.match(clause, /toLower\(l\.name\) = prefix/);
+  assert.match(clause, /STARTS WITH prefix \+ ' '/);
+  assert.match(clause, /STARTS WITH prefix \+ '\('/);
 });
 
 test("creditRole and yearFrom", () => {

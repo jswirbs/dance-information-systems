@@ -58,9 +58,13 @@ export function ReleaseTracks({
                 <Fragment key={`${artist.id}-${artistIndex}`}>
                   {artistIndex > 0 ? " " : null}
                   <span className="name-with-comma">
-                    <button type="button" className="text-button" onClick={() => onOpen("artist", artist.id)}>
-                      {artist.anv || artist.name}
-                    </button>
+                    {artist.id > 0 ? (
+                      <button type="button" className="text-button" onClick={() => onOpen("artist", artist.id)}>
+                        {artist.anv || artist.name}
+                      </button>
+                    ) : (
+                      artist.anv || artist.name
+                    )}
                     {artistIndex < track.artists.length - 1 ? "," : null}
                   </span>
                 </Fragment>

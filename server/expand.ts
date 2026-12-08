@@ -1,4 +1,5 @@
 import { asNumber, asString, asStrings, withSession } from "../shared/db.js";
+import { catalog } from "./cypher.js";
 import type { EntityType, GraphLink, GraphLinkKind, GraphNode, GraphPayload, Seed } from "../shared/types.js";
 
 const CLUSTER_SLOTS = 3;
@@ -105,7 +106,7 @@ async function artistLabels(id: number, exclude: number[], limit: number): Promi
   return neighbors(
     "label",
     `MATCH (seed:Artist {discogsId: $id})-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)<-[:ISSUED]-(l:Label)
-     WHERE NOT l.discogsId IN $exclude
+     WHERE ${catalog("l")} AND NOT l.discogsId IN $exclude
      WITH l, count(DISTINCT r) AS releases, max(r.year) AS year
      RETURN l.discogsId AS id, l.name AS name, year
      ORDER BY releases DESC, coalesce(year, 0) DESC, l.discogsId
@@ -131,7 +132,7 @@ async function labelArtists(id: number, exclude: number[], limit: number): Promi
   return neighbors(
     "artist",
     `MATCH (l:Label {discogsId: $id})-[:ISSUED]->(r:Release)<-[:PRIMARY_ON|APPEARS_ON|REMIXED]-(a:Artist)
-     WHERE coalesce(a.bridge, false) = false AND NOT a.discogsId IN $exclude
+     WHERE ${catalog("a")} AND NOT a.discogsId IN $exclude
      WITH a, count(DISTINCT r) AS releases, max(r.year) AS year
      RETURN a.discogsId AS id, a.name AS name, year
      ORDER BY releases DESC, coalesce(year, 0) DESC, a.discogsId
@@ -156,7 +157,7 @@ async function releaseArtists(id: number, exclude: number[], limit: number): Pro
   return neighbors(
     "artist",
     `MATCH (a:Artist)-[c:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release {discogsId: $id})
-     WHERE coalesce(a.bridge, false) = false AND NOT a.discogsId IN $exclude
+     WHERE ${catalog("a")} AND NOT a.discogsId IN $exclude
      WITH a, collect(DISTINCT type(c)) AS credits
      RETURN a.discogsId AS id, a.name AS name, null AS year,
             CASE WHEN 'PRIMARY_ON' IN credits THEN 2 WHEN 'REMIXED' IN credits THEN 1 ELSE 0 END AS rank
@@ -241,7 +242,7 @@ async function releaseLabels(id: number, exclude: number[], limit: number): Prom
   return neighbors(
     "label",
     `MATCH (l:Label)-[:ISSUED]->(r:Release {discogsId: $id})
-     WHERE NOT l.discogsId IN $exclude
+     WHERE ${catalog("l")} AND NOT l.discogsId IN $exclude
      RETURN l.discogsId AS id, l.name AS name, null AS year
      ORDER BY l.name
      LIMIT $limit`,

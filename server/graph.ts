@@ -2,7 +2,7 @@ import { asNumber, asString, withSession } from "../shared/db.js";
 import { keepSeedComponent } from "../shared/connected.js";
 import { DEFAULT_NODE_CAP, IDENTITY_CAP, MAX_NODE_CAP, MIN_NODE_CAP, RELATED_LIST_LIMIT } from "../shared/constants.js";
 import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload, Seed } from "../shared/types.js";
-import { neoLabel } from "./cypher.js";
+import { catalog as listed, neoLabel } from "./cypher.js";
 import { packConnections, seedFullyPacked, type BridgedPiece, type CatalogPiece, type SeedCatalog } from "./packGraph.js";
 import { relatedDetailed, resolveSeed, uniqueSeeds, type DetailedRow } from "./queries.js";
 import { bridgeReleases, CATALOG_CAP, newest, strongest } from "./rank.js";
@@ -211,7 +211,7 @@ async function releasesForSides(sides: ReleaseSide[]): Promise<Map<string, Found
          ORDER BY rank DESC, coalesce(r.year, 0) DESC, r.discogsId
          LIMIT ${CATALOG_CAP}
          OPTIONAL MATCH (issuing:Label)-[:ISSUED]->(r)
-         WHERE coalesce(issuing.denied, false) = false
+         WHERE ${listed("issuing")}
          WITH r, rank, collect(DISTINCT issuing.discogsId) AS labelIds
          RETURN r.discogsId AS id, r.title AS title, r.year AS year, rank, labelIds
        }
@@ -251,7 +251,7 @@ async function issuingLabels(releases: { releaseId: number; labelId: number | nu
   return withSession(async (session) => {
     const result = await session.run(
       `MATCH (l:Label)-[:ISSUED]->(r:Release)
-       WHERE r.discogsId IN $releaseIds AND coalesce(l.denied, false) = false
+       WHERE r.discogsId IN $releaseIds AND ${listed("l")}
        RETURN r.discogsId AS releaseId, l.discogsId AS id, l.name AS name
        ORDER BY l.name`,
       { releaseIds: releases.map((release) => release.releaseId) },
@@ -423,7 +423,7 @@ async function seedCatalog(seed: Seed, limit: number): Promise<SeedCatalog> {
     if (seed.type === "artist") {
       catalog.aliases = pieces(await session.run(
         `MATCH (seed:Artist {discogsId: $id})-[:ALIAS_OF]-(alias:Artist)
-         WHERE alias <> seed
+         WHERE alias <> seed AND ${listed("alias")}
          WITH DISTINCT alias
          OPTIONAL MATCH (alias)-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)
          WITH alias, count(DISTINCT r) AS releases
@@ -434,7 +434,7 @@ async function seedCatalog(seed: Seed, limit: number): Promise<SeedCatalog> {
       ), "artist");
       catalog.members = pieces(await session.run(
         `MATCH (seed:Artist {discogsId: $id})-[:MEMBER_OF]-(member:Artist)
-         WHERE member <> seed AND coalesce(member.bridge, false) = false
+         WHERE member <> seed AND ${listed("member")}
          WITH DISTINCT member
          OPTIONAL MATCH (member)-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)
          WITH member, count(DISTINCT r) AS releases
@@ -445,6 +445,7 @@ async function seedCatalog(seed: Seed, limit: number): Promise<SeedCatalog> {
       ), "artist");
       catalog.bridged = bridges(await session.run(
         `MATCH (seed:Artist {discogsId: $id})-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release)<-[:ISSUED]-(l:Label)
+         WHERE ${listed("l")}
          WITH seed, l, count(DISTINCT r) AS releases
          ORDER BY releases DESC, l.name
          LIMIT ${take}
@@ -470,7 +471,7 @@ async function seedCatalog(seed: Seed, limit: number): Promise<SeedCatalog> {
     } else if (seed.type === "label") {
       catalog.bridged = bridges(await session.run(
         `MATCH (l:Label {discogsId: $id})-[:ISSUED]->(r:Release)<-[:PRIMARY_ON|APPEARS_ON|REMIXED]-(a:Artist)
-         WHERE coalesce(a.bridge, false) = false
+         WHERE ${listed("a")}
          WITH l, a, count(DISTINCT r) AS releases
          ORDER BY releases DESC, a.name
          LIMIT ${take}
@@ -496,12 +497,13 @@ async function seedCatalog(seed: Seed, limit: number): Promise<SeedCatalog> {
     } else {
       const artists = await session.run(
         `MATCH (a:Artist)-[:PRIMARY_ON|APPEARS_ON|REMIXED]->(r:Release {discogsId: $id})
-         WHERE coalesce(a.bridge, false) = false
+         WHERE ${listed("a")}
          RETURN DISTINCT a.discogsId AS id, a.name AS name`,
         { id: seed.id },
       );
       const labels = await session.run(
         `MATCH (l:Label)-[:ISSUED]->(r:Release {discogsId: $id})
+         WHERE ${listed("l")}
          RETURN DISTINCT l.discogsId AS id, l.name AS name`,
         { id: seed.id },
       );

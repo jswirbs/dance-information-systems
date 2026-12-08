@@ -10,7 +10,7 @@ import type {
   RelatedRow,
   Seed,
 } from "../shared/types.js";
-import { neoLabel } from "./cypher.js";
+import { catalog, isCatalogNode, neoLabel } from "./cypher.js";
 import { tracksForWalk } from "./pathTracks.js";
 import { resolveSeed } from "./queries.js";
 import { joinWalks, type Walk } from "./walkJoin.js";
@@ -406,7 +406,7 @@ async function searchNeighbors(keys: string[]): Promise<SearchEdge[]> {
         to: nodeFrom(type, id, record),
         kind: record.get("kind") as GraphLinkKind,
         startId: asNumber(record.get("startId")),
-        blocked: record.get("bridge") === true || record.get("denied") === true,
+        blocked: !isCatalogNode({ bridge: record.get("bridge"), denied: record.get("denied") }),
       },
     ];
   });
@@ -496,8 +496,7 @@ async function neighborPool(hosts: WalkNode[], allow: PathAllow, stopKeys: Set<s
            MATCH (n)-[rel:${RELS}]-(m)
            WHERE m <> n
              AND (m:Artist OR m:Label OR m:Release)
-             AND coalesce(m.bridge, false) = false
-             AND coalesce(m.denied, false) = false
+             AND ${catalog("m")}
            RETURN m, type(rel) AS kind, startNode(rel).discogsId AS startId
            LIMIT ${CORRIDOR_POOL}
          }
