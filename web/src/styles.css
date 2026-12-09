@@ -235,6 +235,10 @@ main {
 .related-rows > li.release .row-copy::before { background: var(--node-release); }
 .related-rows > li.hover .row-name,
 .related-rows > li.hover .row-copy > small { font-style: italic; }
+.related-rows > li.hover .row-name {
+  /* Italic leans past the advance width; overflow would clip the last glyph. */
+  padding-right: 0.2em;
+}
 .related-rows > li.on .row-name { font-weight: bold; }
 .row-name {
   min-width: 0;
@@ -834,18 +838,6 @@ main {
   z-index: 1;
   /* A long-press opens the node menu. Without this, the browser shows its own callout. */
   -webkit-touch-callout: none;
-}
-/* float-tooltip pins the label to the pointer and drops it 21px, onto the expand button.
-   translate stacks on that transform and lifts the label 14px above the pointer, leaving the
-   library's horizontal shift alone. It already flips above near the bottom of the canvas
-   (no "21px)" in the transform). .tip-below keeps the drop when the top of the frame is
-   too close for the label to fit. The label paints over the play and expand buttons.
-   The frame's own layer keeps it under the settings control, which sits outside the frame. */
-.graph-frame .float-tooltip-kap {
-  z-index: 3;
-}
-.graph-frame .float-tooltip-kap[style*="21px)"]:not(.tip-below) {
-  translate: 0 calc(-100% - 21px - 14px);
 }
 .graph-play,
 .graph-expand {

@@ -11,6 +11,7 @@ import type {
   Seed,
 } from "../shared/types.js";
 import { catalog, isCatalogNode, neoLabel } from "./cypher.js";
+import { attachGraphCaptions } from "./graph.js";
 import { tracksForWalk } from "./pathTracks.js";
 import { resolveSeed } from "./queries.js";
 import { joinWalks, type Walk } from "./walkJoin.js";
@@ -773,7 +774,9 @@ async function toPayload(
     seed: terminals.has(keyOf(node)),
     year: node.year,
     thumbUrl: node.thumbUrl,
+    styles: node.styles,
   }));
+  await attachGraphCaptions(nodes);
   const links: GraphLink[] = walk.links.map((link) => ({
     source: keyOf(link.source),
     target: keyOf(link.target),

@@ -3,11 +3,14 @@ import type { EntityDetail, GraphPayload, PathPayload, RelatedRow } from "../../
 export type GraphGrowth = {
   extra: GraphPayload;
   exhausted: Set<string>;
+  /** Nodes removed from this neighborhood. Anything that then cannot reach a seed leaves with them. */
+  removed: Set<string>;
 };
 
 export const EMPTY_GROWTH: GraphGrowth = {
   extra: { nodes: [], links: [] },
   exhausted: new Set(),
+  removed: new Set(),
 };
 
 export type ExploreCacheEntry = {

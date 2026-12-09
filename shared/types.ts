@@ -53,6 +53,10 @@ export type GraphNode = {
   seed: boolean;
   year?: number | null;
   thumbUrl?: string | null;
+  /** Release styles, for the hover label subtext. */
+  styles?: string[];
+  /** Artist or label profile, plain text for the hover label subtext. */
+  profile?: string | null;
 };
 
 export type GraphLinkKind =

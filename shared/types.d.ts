@@ -46,6 +46,10 @@ export type GraphNode = {
     seed: boolean;
     year?: number | null;
     thumbUrl?: string | null;
+    /** Release styles, for the hover label subtext. */
+    styles?: string[];
+    /** Artist or label profile, plain text for the hover label subtext. */
+    profile?: string | null;
 };
 export type GraphLinkKind = "SIMILAR" | "ISSUED" | "PRIMARY_ON" | "APPEARS_ON" | "REMIXED" | "ALIAS_OF" | "SUBLABEL_OF" | "MEMBER_OF";
 export type GraphLink = {

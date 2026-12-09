@@ -52,6 +52,21 @@ export function serializeShow(show: GraphShow): string {
   return JSON.stringify(show);
 }
 
+/** Nodes taken off this neighborhood. A seed stays. Links that touched a dropped node go with it. */
+export function withoutNodes(payload: GraphPayload | null, removed: ReadonlySet<string>): GraphPayload | null {
+  if (!payload || removed.size === 0) return payload;
+  const drop = new Set<string>();
+  for (const node of payload.nodes) {
+    if (!node.seed && removed.has(node.id)) drop.add(node.id);
+  }
+  if (drop.size === 0) return payload;
+  return {
+    ...payload,
+    nodes: payload.nodes.filter((node) => !drop.has(node.id)),
+    links: payload.links.filter((link) => !drop.has(link.source) && !drop.has(link.target)),
+  };
+}
+
 /**
  * Explore graph after the show toggles.
  * A remix or compilation release stays when a primary credit or a similarity edge remains.
@@ -71,6 +86,27 @@ export function showGraph(payload: GraphPayload | null, show: GraphShow): { node
   const kept = new Set(nodes.map((node) => node.id));
   const links = annotate(payload.links.filter((link) => kept.has(link.source) && kept.has(link.target)));
   return keepSeedComponent(nodes, links);
+}
+
+/** Base neighborhood plus nodes brought in by expanding. The base wins when an id is in both. */
+export function mergeGraph(base: GraphPayload | null, extra: GraphPayload): GraphPayload | null {
+  if (!base) return null;
+  if (extra.nodes.length === 0 && extra.links.length === 0) return base;
+  const nodes = new Map(base.nodes.map((node) => [node.id, node]));
+  for (const node of extra.nodes) if (!nodes.has(node.id)) nodes.set(node.id, node);
+  const links = [...base.links];
+  const seen = new Set(base.links.map(linkKey));
+  for (const link of extra.links) {
+    const id = linkKey(link);
+    if (seen.has(id) || !nodes.has(link.source) || !nodes.has(link.target)) continue;
+    seen.add(id);
+    links.push(link);
+  }
+  return { ...base, nodes: [...nodes.values()], links };
+}
+
+function linkKey(link: GraphLink): string {
+  return `${link.kind}|${link.source}|${link.target}`;
 }
 
 export function keepRow(row: RelatedRow, graph: GraphPayload | null, shown: Set<string> | null, show: GraphShow): boolean {

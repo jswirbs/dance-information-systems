@@ -18,12 +18,13 @@ type MenuFlags = {
   replace: boolean;
   explore: boolean;
   path: boolean;
+  remove: boolean;
 };
 
 export function placeNodeMenu(target: NodeMenuTarget, x: number, y: number, flags: MenuFlags): NodeMenuState {
   return {
     ...target,
-    ...menuPosition(x, y, menuHeight(flags.seed, flags.replace, flags.explore, flags.path)),
+    ...menuPosition(x, y, menuHeight(flags)),
   };
 }
 
@@ -35,6 +36,7 @@ export function NodeContextMenu({
   onReplaceSeed,
   onExploreNode,
   onStartPath,
+  onRemoveNode,
 }: {
   menu: NodeMenuState | null;
   onClose: () => void;
@@ -43,6 +45,7 @@ export function NodeContextMenu({
   onReplaceSeed?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
   onExploreNode?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
   onStartPath?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
+  onRemoveNode?: (node: NodeMenuTarget) => void;
 }) {
   return (
     <Popover
@@ -129,14 +132,37 @@ export function NodeContextMenu({
               Start path from here
             </button>
           )}
+          {onRemoveNode && !menu.seed && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onRemoveNode({
+                  entityType: menu.entityType,
+                  discogsId: menu.discogsId,
+                  name: menu.name,
+                  seed: menu.seed,
+                });
+                onClose();
+              }}
+            >
+              Remove node
+            </button>
+          )}
         </>
       )}
     </Popover>
   );
 }
 
-function menuHeight(seedAction: boolean, replaceAction: boolean, exploreAction: boolean, startPathAction: boolean): number {
-  const items = 1 + (exploreAction ? 1 : 0) + (seedAction ? 1 : 0) + (replaceAction ? 1 : 0) + (startPathAction ? 1 : 0);
+function menuHeight(flags: MenuFlags): number {
+  const items =
+    1 +
+    (flags.explore ? 1 : 0) +
+    (flags.seed ? 1 : 0) +
+    (flags.replace ? 1 : 0) +
+    (flags.path ? 1 : 0) +
+    (flags.remove ? 1 : 0);
   return items * 32;
 }
 

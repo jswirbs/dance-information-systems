@@ -1,4 +1,4 @@
-import { asNumber, asString, withSession } from "../shared/db.js";
+import { asNumber, asString, asStrings, withSession } from "../shared/db.js";
 import { keepSeedComponent } from "../shared/connected.js";
 import { DEFAULT_NODE_CAP, IDENTITY_CAP, MAX_NODE_CAP, MIN_NODE_CAP, RELATED_LIST_LIMIT } from "../shared/constants.js";
 import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload, Seed } from "../shared/types.js";
@@ -22,17 +22,86 @@ export async function graphFor(
     const chosen = target && seeds.some((seed) => seed.type === target) ? target : seeds[0]!.type;
     const payload = await relatedGraph(seeds, chosen, cap);
     const kept = keepSeedComponent(payload.nodes, payload.links);
-    await attachGraphThumbs(kept.nodes);
+    await attachGraphExtras(kept.nodes);
     return kept;
   }
   const { payload, catalogs } = await connectionsGraph(seeds, cap);
   const kept = keepSeedComponent(payload.nodes, payload.links);
-  await attachGraphThumbs(kept.nodes);
+  await attachGraphExtras(kept.nodes);
   const keptIds = new Set(kept.nodes.map((node) => node.id));
   const closedSeeds = catalogs
     .filter((catalog) => seedFullyPacked(catalog, keptIds, cap))
     .map((catalog) => `${catalog.seed.type}:${catalog.seed.id}`);
   return { ...kept, closedSeeds };
+}
+
+/** Thumbnails plus the short fields the hover label needs. */
+export async function attachGraphExtras(nodes: GraphNode[]): Promise<void> {
+  await Promise.all([attachGraphThumbs(nodes), attachGraphCaptions(nodes)]);
+}
+
+/** Release styles and artist/label profiles for the hover label subtext. */
+export async function attachGraphCaptions(nodes: GraphNode[]): Promise<void> {
+  if (nodes.length === 0) return;
+  const ids: Record<EntityType, number[]> = { artist: [], label: [], release: [] };
+  for (const node of nodes) ids[node.entityType].push(node.discogsId);
+  const profiles = new Map<string, string | null>();
+  const styles = new Map<string, string[]>();
+  await withSession(async (session) => {
+    if (ids.artist.length > 0) {
+      const result = await session.run(
+        `UNWIND $ids AS id MATCH (n:Artist {discogsId: id}) RETURN id, n.profile AS profile`,
+        { ids: ids.artist },
+      );
+      for (const record of result.records) {
+        const id = asNumber(record.get("id"));
+        if (id == null) continue;
+        profiles.set(`artist:${id}`, plainBlurb(asString(record.get("profile"))));
+      }
+    }
+    if (ids.label.length > 0) {
+      const result = await session.run(
+        `UNWIND $ids AS id MATCH (n:Label {discogsId: id}) RETURN id, n.profile AS profile`,
+        { ids: ids.label },
+      );
+      for (const record of result.records) {
+        const id = asNumber(record.get("id"));
+        if (id == null) continue;
+        profiles.set(`label:${id}`, plainBlurb(asString(record.get("profile"))));
+      }
+    }
+    if (ids.release.length > 0) {
+      const result = await session.run(
+        `UNWIND $ids AS id MATCH (n:Release {discogsId: id}) RETURN id, n.styles AS styles`,
+        { ids: ids.release },
+      );
+      for (const record of result.records) {
+        const id = asNumber(record.get("id"));
+        if (id == null) continue;
+        styles.set(`release:${id}`, asStrings(record.get("styles")));
+      }
+    }
+  });
+  for (const node of nodes) {
+    const key = `${node.entityType}:${node.discogsId}`;
+    if (node.entityType === "release") node.styles = styles.get(key) ?? [];
+    else node.profile = profiles.get(key) ?? null;
+  }
+}
+
+/** Strip Discogs markup and keep the blurb short for the graph payload. */
+function plainBlurb(raw: string | null): string | null {
+  if (!raw) return null;
+  const text = raw
+    .replace(/\r\n/g, "\n")
+    .replace(/\[url=[^\]]*\]([\s\S]*?)\[\/url\]/gi, "$1")
+    .replace(/\[\/?(?:b|i|u|s)\]/gi, "")
+    .replace(/\[(?:a|l|r|m)=([^\]]+)\]/gi, "$1")
+    .replace(/\[(?:a|l|r|m)\d+\]/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return null;
+  return text.length > 240 ? `${text.slice(0, 239).trimEnd()}…` : text;
 }
 
 async function connectionsGraph(seeds: Seed[], cap: number): Promise<{ payload: GraphPayload; catalogs: SeedCatalog[] }> {

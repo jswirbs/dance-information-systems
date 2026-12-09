@@ -9,7 +9,7 @@ import { EMPTY_GROWTH, type GraphGrowth } from "./cache";
 import { orbGravity } from "./cursor";
 import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../../shared/constants";
 import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload } from "../../shared/types";
-import { DEFAULT_SHOW, SHOW_FIELDS, SHOW_PREF, parseShow, serializeShow, showGraph, type GraphShow, type ShownLink } from "./showGraph";
+import { DEFAULT_SHOW, SHOW_FIELDS, SHOW_PREF, mergeGraph, parseShow, serializeShow, showGraph, withoutNodes, type GraphShow, type ShownLink } from "./showGraph";
 import { ringRadii, ringRadius, scatterRings, seatRingNode, setOnRing } from "./rings";
 import { usePref } from "./prefs";
 import { EntityPlayButton } from "./EntityPlay";
@@ -86,6 +86,9 @@ const SELECTED_DIM_ALPHA = 0.32;
 // The hover ring matches the selected stroke, drawn at a fraction of its opacity.
 const HOVER_RING_ALPHA = 0.45;
 const LABEL_FONT = 11;
+// Screen pixels. Subtext wraps inside this width and stops at two lines.
+const LABEL_SUB_WIDTH = 168;
+const LABEL_SUB_LINES = 2;
 const LAYOUT_PREF = "dis-graph-layout";
 const DEFAULT_LAYOUT: ExploreLayout = "proximity";
 const FADE_TAU = 110;
@@ -128,6 +131,7 @@ export function GraphView({
   seedCount = 0,
   onExploreNode,
   onStartPath,
+  onRemoveNode,
   emptyMessage = "Add a seed to draw the neighborhood.",
   showNodeCap = true,
   layout = "force",
@@ -151,6 +155,7 @@ export function GraphView({
   seedCount?: number;
   onExploreNode?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
   onStartPath?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
+  onRemoveNode?: (node: { entityType: EntityType; discogsId: number; name: string; seed: boolean }) => void;
   emptyMessage?: string;
   showNodeCap?: boolean;
   layout?: "force" | "path";
@@ -255,6 +260,9 @@ export function GraphView({
   const heldCamera = useRef<{ zoom: number; x: number; y: number } | null>(null);
   const labelIds = useRef<Set<string> | null>(null);
   const hoverRef = useRef<string | null>(null);
+  // Last hovered label while its subtext eases out after the pointer leaves.
+  const subNodeId = useRef<string | null>(null);
+  const subAlpha = useRef(0);
   // List hover, when that entity is actually drawn. Graph pointer hover still wins.
   const listedHover = useRef<string | null>(null);
   const highlightReport = useRef(onHighlight);
@@ -279,6 +287,7 @@ export function GraphView({
   const nodeAlpha = useRef(new Map<string, number>());
   const linkAlpha = useRef(new Map<string, number>());
   const fadeClock = useRef(0);
+  const subClock = useRef(0);
   const fadingRef = useRef(false);
   const activeLayout: GraphLayout = layout === "path" ? "path" : exploreLayout;
   const layoutRef = useRef(activeLayout);
@@ -316,11 +325,13 @@ export function GraphView({
   }
 
   const extra = layout !== "path" ? growth.extra : EMPTY_GRAPH;
-  const shown = useMemo(() => mergePayload(payload, extra), [payload, extra]);
+  const shown = useMemo(() => mergeGraph(payload, extra), [payload, extra]);
   const projected = useMemo(() => {
     if (layout === "path") return { nodes: shown?.nodes ?? [], links: shown?.links ?? [] };
-    return showGraph(shown, show);
-  }, [shown, show, layout]);
+    // Removed nodes stay in the payload so expand will not fetch them again.
+    // showGraph then drops anyone left with no path to a seed.
+    return showGraph(withoutNodes(shown, growth.removed), show);
+  }, [shown, show, layout, growth.removed]);
   const data = useMemo(() => {
     const signature = activeLayout === "path" ? orderedSignature(projected) : graphSignature(projected);
     const store = graphStore.current;
@@ -540,7 +551,11 @@ export function GraphView({
       const highlight = activeLayout === "path" ? null : hover;
       const now = performance.now();
       const morphing = advanceShapes(data.nodes, imagesOn, hover, selectedId, shapes.current, now);
-      const moving = easeHover(data.nodes, data.links, highlight, selectedId, nodeAlpha.current, linkAlpha.current, fadeClock) || morphing;
+      const fadingHover = easeHover(data.nodes, data.links, highlight, selectedId, nodeAlpha.current, linkAlpha.current, fadeClock);
+      // Subtext follows pointer hover in every layout, including pathfinder.
+      if (hover) subNodeId.current = hover;
+      const subMoving = easeRef(subAlpha, hover ? 1 : 0, subClock);
+      const moving = fadingHover || morphing || subMoving;
       const picturingNow = imagesOn && pictureBusy(data.nodes, knownThumbs.current);
       if (picturingNow !== pictureRef.current) {
         pictureRef.current = picturingNow;
@@ -600,27 +615,52 @@ export function GraphView({
     (context: CanvasRenderingContext2D, scale: number) => {
       const ids = labelIds.current;
       const hover = hoverRef.current;
-      const highlighted = ids != null && hover ? neighborIds(data.links, hover) : null;
+      // Keep the fading subtext's node on top after the pointer leaves.
+      const frontId = hover ?? (subAlpha.current > 0.02 ? subNodeId.current : null);
+      const highlighted = ids != null && hover && activeLayout !== "path" ? neighborIds(data.links, hover) : null;
       const labeled = data.nodes.filter((node) => ids == null || ids.has(node.id));
-      // The hovered name paints above its neighbors, and those above every other name,
-      // so a force-shown label stays readable where names overlap.
-      labeled.sort((a, b) => labelRank(a, hover, selectedId, highlighted) - labelRank(b, hover, selectedId, highlighted));
-      if (imagesOn && hover) {
-        const cover = data.nodes.find((node) => node.id === hover);
-        if (cover) paintNode(cover, context, scale);
+      if (frontId && !labeled.some((node) => node.id === frontId)) {
+        const front = data.nodes.find((node) => node.id === frontId);
+        if (front) labeled.push(front);
       }
-      for (const node of labeled) {
+      // Names under the front node paint first. The disc is redrawn, then its label,
+      // so a grown hover square is not covered by a neighbor's name.
+      labeled.sort((a, b) => labelRank(a, frontId, selectedId, highlighted) - labelRank(b, frontId, selectedId, highlighted));
+      const under = frontId ? labeled.filter((node) => node.id !== frontId) : labeled;
+      const front = frontId ? labeled.find((node) => node.id === frontId) : null;
+      const palette = paletteRef.current;
+      for (const node of under) {
         const now = performance.now();
         const progress = imagesOn ? shapeNow(shapes.current, node.id, now) : 0;
         const lift = imagesOn ? liftNow(shapes.current, node.id, now) : 0;
-        drawLabel(node, context, scale, nodeAlpha.current.get(node.id) ?? 1, paletteRef.current.fg, outerHalf(node, imagesOn, progress, lift, scale));
+        drawLabel(node, context, scale, nodeAlpha.current.get(node.id) ?? 1, 0, palette.fg, palette.bg, outerHalf(node, imagesOn, progress, lift, scale));
+      }
+      if (front) {
+        paintNode(front, context, scale);
+        const now = performance.now();
+        const progress = imagesOn ? shapeNow(shapes.current, front.id, now) : 0;
+        const lift = imagesOn ? liftNow(shapes.current, front.id, now) : 0;
+        const showSub = front.id === subNodeId.current ? subAlpha.current : 0;
+        drawLabel(
+          front,
+          context,
+          scale,
+          nodeAlpha.current.get(front.id) ?? 1,
+          showSub,
+          palette.fg,
+          palette.bg,
+          outerHalf(front, imagesOn, progress, lift, scale),
+        );
       }
     },
-    [data.links, data.nodes, imagesOn, paintNode, selectedId],
+    [activeLayout, data.links, data.nodes, imagesOn, paintNode, selectedId],
   );
 
   useEffect(() => {
     hoverRef.current = null;
+    subNodeId.current = null;
+    subAlpha.current = 0;
+    subClock.current = 0;
     setHoverNode(null);
     return () => {
       if (hoverClear.current != null) window.clearTimeout(hoverClear.current);
@@ -700,7 +740,27 @@ export function GraphView({
     return dx * dx + dy * dy;
   }
 
+  // The expanded image, its buttons, and the gap between them. A neighbor underneath
+  // that square must not take the pointer while it is still on this region.
+  function coverUnderPointer(clientX: number, clientY: number): DrawNode | null {
+    if (!imagesOn) return null;
+    const id = hoverRef.current;
+    const node = id ? graphStore.current.cache.get(id) : undefined;
+    const graph = ref.current;
+    const canvas = frameRef.current?.querySelector("canvas");
+    if (!node || !graph || !canvas) return null;
+    const zoom = Math.max(graph.zoom(), 0.01);
+    const cover = hoverCover(node, zoom, layoutRef.current !== "path");
+    if (!cover) return null;
+    const origin = canvas.getBoundingClientRect();
+    const point = graph.graph2ScreenCoords(node.x ?? 0, node.y ?? 0);
+    const dx = (clientX - origin.left - point.x) / zoom;
+    const dy = (clientY - origin.top - point.y) / zoom;
+    return coversPoint(cover, dx, dy) ? node : null;
+  }
+
   function pointerHitsNode(clientX: number, clientY: number, node: DrawNode): boolean {
+    if (coverUnderPointer(clientX, clientY)?.id === node.id) return true;
     const graph = ref.current;
     const canvas = frameRef.current?.querySelector("canvas");
     if (!graph || !canvas) return false;
@@ -710,9 +770,11 @@ export function GraphView({
     return dist <= reach * reach;
   }
 
-  // Closest node whose hit circle contains the pointer. Later nodes win a tie, matching
-  // the canvas hit test, which keeps the last color painted at that pixel.
+  // The hovered image wins across its square and the buttons. Otherwise the closest
+  // node whose hit circle contains the pointer, matching the canvas hit test on a tie.
   function nodeUnderPointer(clientX: number, clientY: number): DrawNode | null {
+    const covered = coverUnderPointer(clientX, clientY);
+    if (covered) return covered;
     const graph = ref.current;
     const canvas = frameRef.current?.querySelector("canvas");
     if (!graph || !canvas) return null;
@@ -778,7 +840,7 @@ export function GraphView({
       // A short page is the end of that node's ordered neighbors.
       if (added.nodes.length < EXPAND_BATCH) exhausted.add(node.id);
       // Keep links that touch the graph already on screen. Those ends are not in the extra set yet.
-      onGrowth(key, { extra: appendPayload(prior.extra, added), exhausted });
+      onGrowth(key, { extra: appendPayload(prior.extra, added), exhausted, removed: prior.removed });
     } catch {
       // A failed lookup leaves the button ready for another try.
     } finally {
@@ -795,6 +857,7 @@ export function GraphView({
     if (same) return;
     highlightReport.current?.(node.id);
     fadeClock.current = 0;
+    subClock.current = 0;
     setFading(true);
   }
 
@@ -807,6 +870,7 @@ export function GraphView({
     if (same) return;
     if (layoutRef.current !== "path") {
       fadeClock.current = 0;
+      subClock.current = 0;
       setFading(true);
     }
   }
@@ -820,6 +884,7 @@ export function GraphView({
     hoverRef.current = null;
     setHoverNode(null);
     fadeClock.current = 0;
+    subClock.current = 0;
     setFading(true);
     highlightReport.current?.(null);
   }
@@ -839,9 +904,14 @@ export function GraphView({
   }, [highlightId]);
 
   useEffect(() => {
+    const id = hoverRef.current;
+    if (id && !data.nodes.some((node) => node.id === id)) {
+      clearHighlight();
+      return;
+    }
     if (layoutRef.current === "path" || pointerInside.current) return;
     const listed = listedHover.current;
-    if (listed) pinHighlight(listed);
+    if (listed && data.nodes.some((node) => node.id === listed)) pinHighlight(listed);
   }, [data]);
 
   useEffect(() => {
@@ -880,30 +950,6 @@ export function GraphView({
     };
   }, []);
 
-  // The label is placed under the pointer during the graph's animation frame. Check on the
-  // next frame, once its height is known, and keep that placement only when raising the
-  // label would clip it at the top of the frame. See .float-tooltip-kap in styles.css.
-  useEffect(() => {
-    const frame = frameRef.current;
-    if (!frame) return;
-    let frameId = 0;
-    const placeTip = (event: PointerEvent) => {
-      cancelAnimationFrame(frameId);
-      const y = event.clientY;
-      frameId = requestAnimationFrame(() => {
-        const tip = frame.querySelector(".float-tooltip-kap");
-        if (!(tip instanceof HTMLElement) || tip.offsetHeight === 0) return;
-        const room = y - frame.getBoundingClientRect().top;
-        tip.classList.toggle("tip-below", room < tip.offsetHeight + 16);
-      });
-    };
-    frame.addEventListener("pointermove", placeTip);
-    return () => {
-      cancelAnimationFrame(frameId);
-      frame.removeEventListener("pointermove", placeTip);
-    };
-  }, []);
-
   function openNodeMenu(node: DrawNode, clientX: number, clientY: number) {
     setOpen(false);
     setMenu(
@@ -921,6 +967,7 @@ export function GraphView({
           replace: onReplaceSeed != null && !node.seed,
           explore: onExploreNode != null,
           path: onStartPath != null,
+          remove: onRemoveNode != null && !node.seed,
         },
       ),
     );
@@ -1175,7 +1222,7 @@ export function GraphView({
             cooldownTicks={activeLayout === "rings" ? 130 : 68}
             d3AlphaDecay={0.032}
             autoPauseRedraw={!fading && !auraLive && !auraMoving && !blending && !picturing}
-            nodeLabel={activeLayout === "path" ? () => "" : (node) => nodePhrase(node as DrawNode)}
+            nodeLabel={() => ""}
             linkLabel={(link) => linkPhrase(link as SimLink)}
             linkColor={(link) => linkPaint(link as SimLink, linkPresence(link as SimLink, linkAlpha.current), paletteRef.current.ink)}
             linkWidth={(link) => linkWidth(link as SimLink, linkPresence(link as SimLink, linkAlpha.current))}
@@ -1184,16 +1231,24 @@ export function GraphView({
               const play = nowPlaying.current.link;
               if (play && linkCarries(link as SimLink, play)) paintEdgePulse(link as SimLink, context, scale, aura.current, paletteRef.current);
             }}
-            onNodeClick={(node) => {
+            onNodeClick={(node, event) => {
               if (suppressNodeClick.current) return;
-              const drawn = node as DrawNode;
+              const drawn = nodeUnderPointer(event.clientX, event.clientY) ?? (node as DrawNode);
               onSelect(drawn.entityType, drawn.discogsId);
             }}
             onNodeRightClick={(node, event) => {
-              openNodeMenu(node as DrawNode, event.clientX, event.clientY);
+              const drawn = nodeUnderPointer(event.clientX, event.clientY) ?? (node as DrawNode);
+              openNodeMenu(drawn, event.clientX, event.clientY);
             }}
             onNodeHover={(node) => {
               if (!pointerInside.current) return;
+              // The canvas hit test paints later nodes on top, so a circle under the
+              // expanded square can win the pixel. Keep the node that owns that square.
+              const covered = coverUnderPointer(pointer.current.x, pointer.current.y);
+              if (covered) {
+                holdHover(covered);
+                return;
+              }
               if (node) holdHover(node as DrawNode);
               else releaseHover();
             }}
@@ -1214,19 +1269,38 @@ export function GraphView({
               const radius = outerHalf(drawn, imagesOn, progress, lift, scaleSafe);
               const hit = Math.max(NODE_HIT, progress > 0.001 ? radius * Math.SQRT2 : radius);
               const button = PLAY_BUTTON / scaleSafe;
+              const ownerId = hoverRef.current;
+              const owner = imagesOn && ownerId && !hovered ? graphStore.current.cache.get(ownerId) : undefined;
+              const ownerCover = owner ? hoverCover(owner, scaleSafe, layout !== "path") : null;
+              context.save();
+              // Drop this node's hit pixels where the expanded image, its buttons, and
+              // the gap between them already own the pointer.
+              if (ownerCover) {
+                context.beginPath();
+                context.rect(-1e6, -1e6, 2e6, 2e6);
+                traceCover(context, ownerCover);
+                context.clip("evenodd");
+              }
               context.fillStyle = color;
               context.beginPath();
-              context.arc(x, y, hit, 0, Math.PI * 2);
-              // A bridge to the play button, which sits just left of the circle. The button
-              // itself is HTML, so the hit area only has to meet its right edge.
-              const edge = radius + LABEL_GAP;
-              if (edge > hit) context.rect(x - edge, y - button / 2, edge - hit, button);
-              // A bridge down to the expand button, which sits just below the circle.
-              if (layout !== "path") {
-                const below = edge + button;
-                if (below > hit) context.rect(x - button / 2, y + hit, button, below - hit);
+              if (imagesOn && hovered) {
+                const cover = hoverCover(drawn, scaleSafe, layout !== "path");
+                if (cover) traceCover(context, cover);
+                else context.arc(x, y, hit, 0, Math.PI * 2);
+              } else {
+                context.arc(x, y, hit, 0, Math.PI * 2);
+                // A bridge to the play button, which sits just left of the circle. The button
+                // itself is HTML, so the hit area only has to meet its right edge.
+                const edge = radius + LABEL_GAP;
+                if (edge > hit) context.rect(x - edge, y - button / 2, edge - hit, button);
+                // A bridge down to the expand button, which sits just below the circle.
+                if (layout !== "path") {
+                  const below = edge + button;
+                  if (below > hit) context.rect(x - button / 2, y + hit, button, below - hit);
+                }
               }
               context.fill();
+              context.restore();
             }}
           />
         ) : null}
@@ -1264,6 +1338,7 @@ export function GraphView({
         onReplaceSeed={onReplaceSeed}
         onExploreNode={onExploreNode}
         onStartPath={onStartPath}
+        onRemoveNode={onRemoveNode}
       />
     </>
   );
@@ -1356,6 +1431,8 @@ function takeNode(node: GraphNode, cache: Map<string, DrawNode>): { node: DrawNo
   existing.seed = node.seed;
   existing.year = node.year ?? existing.year;
   if (node.thumbUrl) existing.thumbUrl = node.thumbUrl;
+  if (node.styles !== undefined) existing.styles = node.styles;
+  if (node.profile !== undefined) existing.profile = node.profile;
   existing.vx = 0;
   existing.vy = 0;
   return { node: existing, wasSeed };
@@ -1970,11 +2047,6 @@ function crossRelease(link: SimLink): boolean {
   return (source === "release") !== (target === "release");
 }
 
-function nodePhrase(node: DrawNode): string {
-  const year = node.entityType === "release" && node.year ? ` (${node.year})` : "";
-  return `${node.name}${year} · ${node.entityType}`;
-}
-
 function linkPhrase(link: SimLink): string {
   // Artist and label lists sort related releases by year, and that year is stored on the
   // similarity edge. It is not a score, so the edge stays "similar".
@@ -2043,6 +2115,18 @@ function easeHover(
     moving = easeToward(linkAlpha, key, lit ? 1 : 0, step) || moving;
   }
   for (const key of linkAlpha.keys()) if (!seenLinks.has(key)) linkAlpha.delete(key);
+  return moving;
+}
+
+function easeRef(value: { current: number }, target: number, clock: { current: number }): boolean {
+  const now = performance.now();
+  const dt = clock.current === 0 ? 16 : Math.min(48, Math.max(0, now - clock.current));
+  clock.current = now;
+  const step = 1 - Math.exp(-dt / FADE_TAU);
+  const next = value.current + (target - value.current) * step;
+  const snapped = Math.abs(next - target) < FADE_SNAP ? target : next;
+  const moving = Math.abs(snapped - value.current) > 0.0005 || Math.abs(snapped - target) > FADE_SNAP;
+  value.current = snapped;
   return moving;
 }
 
@@ -2151,22 +2235,6 @@ function appendPayload(base: GraphPayload, extra: GraphPayload): GraphPayload {
   for (const link of extra.links) {
     const id = graphLinkKey(link);
     if (seen.has(id)) continue;
-    seen.add(id);
-    links.push(link);
-  }
-  return { nodes: [...nodes.values()], links };
-}
-
-function mergePayload(base: GraphPayload | null, extra: GraphPayload): GraphPayload | null {
-  if (!base) return null;
-  if (extra.nodes.length === 0 && extra.links.length === 0) return base;
-  const nodes = new Map(base.nodes.map((node) => [node.id, node]));
-  for (const node of extra.nodes) if (!nodes.has(node.id)) nodes.set(node.id, node);
-  const links = [...base.links];
-  const seen = new Set(base.links.map(graphLinkKey));
-  for (const link of extra.links) {
-    const id = graphLinkKey(link);
-    if (seen.has(id) || !nodes.has(link.source) || !nodes.has(link.target)) continue;
     seen.add(id);
     links.push(link);
   }
@@ -2527,19 +2595,127 @@ function drawNode(
   context.restore();
 }
 
-function drawLabel(node: DrawNode, context: CanvasRenderingContext2D, scale: number, alpha: number, fg: string, radius: number) {
+function drawLabel(
+  node: DrawNode,
+  context: CanvasRenderingContext2D,
+  scale: number,
+  alpha: number,
+  subAlpha: number,
+  fg: string,
+  bg: string,
+  radius: number,
+) {
   const x = node.x;
   const y = node.y;
   if (x == null || y == null || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  const safe = Math.max(scale, 0.01);
+  const left = x + radius + LABEL_GAP;
   context.save();
   context.globalAlpha = alpha;
-  const fontSize = LABEL_FONT / scale;
-  context.font = `${fontSize}px sans-serif`;
-  context.fillStyle = fg;
   context.textAlign = "left";
   context.textBaseline = "middle";
-  context.fillText(node.name, x + radius + LABEL_GAP, y);
+  const fontSize = LABEL_FONT / safe;
+  context.font = `${fontSize}px sans-serif`;
+  paintHaloText(context, node.name, left, y, fg, bg, 3 / safe);
+  const blurb = subAlpha > 0.02 ? labelSubtext(node) : null;
+  if (blurb) {
+    const maxWidth = LABEL_SUB_WIDTH / safe;
+    const lines = wrapLabelLines(context, blurb, maxWidth, LABEL_SUB_LINES);
+    // Sit a full line below the name so the softer subtext does not kiss the title.
+    const gap = fontSize * 1.35;
+    const leading = fontSize * 1.2;
+    context.globalAlpha = alpha * subAlpha * 0.72;
+    for (let i = 0; i < lines.length; i += 1) {
+      paintHaloText(context, lines[i]!, left, y + gap + leading * i, fg, bg, 3 / safe);
+    }
+  }
   context.restore();
+}
+
+function labelSubtext(node: DrawNode): string | null {
+  if (node.entityType === "release") {
+    const styles = (node.styles ?? []).filter(Boolean);
+    const year = node.year != null ? String(node.year) : "";
+    const detail = styles.join(", ");
+    if (year && detail) return `${year} · ${detail}`;
+    return year || detail || null;
+  }
+  const profile = node.profile?.trim();
+  return profile || null;
+}
+
+function paintHaloText(
+  context: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  fg: string,
+  bg: string,
+  width: number,
+) {
+  // A soft plate of the page color, invisible on the empty canvas and a buffer over nodes.
+  context.lineWidth = width;
+  context.lineJoin = "round";
+  context.miterLimit = 2;
+  context.strokeStyle = rgba(bg, 0.88);
+  context.strokeText(text, x, y);
+  context.fillStyle = fg;
+  context.fillText(text, x, y);
+}
+
+function wrapLabelLines(context: CanvasRenderingContext2D, text: string, maxWidth: number, maxLines: number): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let current = "";
+  const push = (line: string) => {
+    if (line) lines.push(line);
+  };
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    const next = current ? `${current} ${word}` : word;
+    if (context.measureText(next).width <= maxWidth) {
+      current = next;
+      continue;
+    }
+    if (lines.length === maxLines - 1) {
+      push(fitEllipsis(context, current ? `${current} ${words.slice(i).join(" ")}` : word, maxWidth));
+      return lines;
+    }
+    if (current) push(current);
+    if (context.measureText(word).width > maxWidth) {
+      if (lines.length === maxLines - 1) {
+        push(fitEllipsis(context, word, maxWidth));
+        return lines;
+      }
+      push(fitEllipsis(context, word, maxWidth));
+      current = "";
+      continue;
+    }
+    current = word;
+  }
+  if (current) {
+    if (lines.length >= maxLines) {
+      lines[maxLines - 1] = fitEllipsis(context, `${lines[maxLines - 1]} ${current}`, maxWidth);
+    } else {
+      push(current);
+    }
+  }
+  return lines.slice(0, maxLines);
+}
+
+function fitEllipsis(context: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (context.measureText(text).width <= maxWidth) return text;
+  const ellipsis = "…";
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (context.measureText(text.slice(0, mid).trimEnd() + ellipsis).width <= maxWidth) low = mid;
+    else high = mid - 1;
+  }
+  const clipped = text.slice(0, low).trimEnd();
+  return clipped ? `${clipped}${ellipsis}` : ellipsis;
 }
 
 function parseImages(raw: string): boolean | null {
@@ -2667,6 +2843,43 @@ function graphImageNodes(
   }
   if (releases) fetch.push(...anchors);
   return fetch;
+}
+
+type HoverCover = {
+  x: number;
+  y: number;
+  half: number;
+  gap: number;
+  button: number;
+  expand: boolean;
+};
+
+function hoverCover(node: DrawNode, scale: number, expand: boolean): HoverCover | null {
+  if (node.x == null || node.y == null || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return null;
+  const safe = Math.max(scale, 0.01);
+  return {
+    x: node.x,
+    y: node.y,
+    half: outerHalf(node, true, 1, 1, safe),
+    gap: LABEL_GAP,
+    button: PLAY_BUTTON / safe,
+    expand,
+  };
+}
+
+function coversPoint(cover: HoverCover, dx: number, dy: number): boolean {
+  const { half, gap, button, expand } = cover;
+  if (Math.abs(dx) <= half && Math.abs(dy) <= half) return true;
+  const beside = dx <= -half && dx >= -half - gap - button && Math.abs(dy) <= button / 2;
+  const below = expand && dy >= half && dy <= half + gap + button && Math.abs(dx) <= button / 2;
+  return beside || below;
+}
+
+function traceCover(context: CanvasRenderingContext2D, cover: HoverCover) {
+  const { x, y, half, gap, button, expand } = cover;
+  context.rect(x - half, y - half, half * 2, half * 2);
+  context.rect(x - half - gap - button, y - button / 2, gap + button, button);
+  if (expand) context.rect(x - button / 2, y + half, button, gap + button);
 }
 
 function hitReach(node: DrawNode, zoom: number, images: boolean, shapes: Map<string, Shape>, hoverId: string | null, selectedId: string | null): number {

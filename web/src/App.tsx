@@ -392,7 +392,11 @@ export function App() {
     Promise.all([api.related(body, exploreMode, listLimit, target), api.graph(body, exploreMode, graphCap, target)])
       .then(([nextRows, nextGraph]) => {
         if (cancelled) return;
-        const entry = { rows: nextRows, graph: nextGraph, growth: { extra: { nodes: [], links: [] }, exhausted: new Set<string>() } };
+        const entry = {
+          rows: nextRows,
+          graph: nextGraph,
+          growth: { extra: { nodes: [], links: [] }, exhausted: new Set<string>(), removed: new Set<string>() },
+        };
         exploreCache.set(exploreKey, entry);
         setRows(nextRows);
         setGraph(nextGraph);
@@ -518,6 +522,16 @@ export function App() {
     const entry = exploreCache.get(key);
     if (entry) entry.growth = next;
     setGrowth(next);
+  }
+
+  function removeGraphNode(node: { entityType: EntityType; discogsId: number; seed: boolean }) {
+    if (node.seed) return;
+    const id = `${node.entityType}:${node.discogsId}`;
+    if (growth.removed.has(id)) return;
+    const removed = new Set(growth.removed);
+    removed.add(id);
+    // The node leaves this neighborhood. The drawn graph then drops anyone left with no path to a seed.
+    rememberGrowth(exploreKey, { ...growth, removed });
   }
 
   function startPath(node: { entityType: EntityType; discogsId: number; name: string }) {
@@ -764,6 +778,9 @@ export function App() {
               onToggleSeed={toggleSeed}
               onReplaceSeed={(node) => replaceSeed(nodeHit(node))}
               onStartPath={startPath}
+              onRemoveNode={removeGraphNode}
+              removed={growth.removed}
+              extra={growth.extra}
             />
           ) : (
             <PathPanel
@@ -812,6 +829,7 @@ export function App() {
               onGrowth={rememberGrowth}
               onToggleSeed={toggleSeed}
               onReplaceSeed={(node) => replaceSeed(nodeHit(node))}
+              onRemoveNode={removeGraphNode}
               relatedType={exploreMode === "related" ? (nav.explore.related ?? seeds[0]?.type) : undefined}
               exploreMode={exploreMode}
               loading={exploreLoading}

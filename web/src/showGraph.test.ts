@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { GraphNode, GraphPayload, RelatedRow } from "../../shared/types";
-import { DEFAULT_SHOW, keepRow, showGraph, type GraphShow } from "./showGraph";
+import { DEFAULT_SHOW, keepRow, showGraph, withoutNodes, type GraphShow } from "./showGraph";
 
 function node(id: string, seed = false): GraphNode {
   const [entityType, discogs] = id.split(":");
@@ -134,6 +134,40 @@ test("the sublabel toggle hides a label family neighbor of the seed", () => {
   );
   const hidden = showGraph(graph, { ...DEFAULT_SHOW, sublabel: false });
   assert.deepEqual(hidden.nodes.map((item) => item.id).sort(), ["label:1", "label:3"]);
+});
+
+test("removing a bridge drops nodes that lose their path to a seed", () => {
+  const graph = payload(
+    [node("artist:1", true), node("release:2"), node("artist:3"), node("artist:4"), node("release:5")],
+    [
+      { source: "artist:1", target: "release:2", kind: "PRIMARY_ON" },
+      { source: "release:2", target: "artist:3", kind: "PRIMARY_ON" },
+      { source: "artist:1", target: "artist:4", kind: "SIMILAR", score: 1 },
+      { source: "artist:1", target: "release:5", kind: "PRIMARY_ON" },
+      { source: "release:5", target: "artist:3", kind: "PRIMARY_ON" },
+    ],
+  );
+  const bridged = showGraph(withoutNodes(graph, new Set(["release:2"])), DEFAULT_SHOW);
+  assert.deepEqual(bridged.nodes.map((item) => item.id).sort(), ["artist:1", "artist:3", "artist:4", "release:5"]);
+  const cut = showGraph(withoutNodes(graph, new Set(["release:2", "release:5"])), DEFAULT_SHOW);
+  assert.deepEqual(cut.nodes.map((item) => item.id).sort(), ["artist:1", "artist:4"]);
+  assert.equal(withoutNodes(graph, new Set(["artist:1"]))?.nodes.length, graph.nodes.length);
+});
+
+test("a removed node leaves the list, and so does a node that lost the seed", () => {
+  const graph = payload(
+    [node("artist:1", true), node("release:2"), node("artist:3"), node("artist:4")],
+    [
+      { source: "artist:1", target: "release:2", kind: "PRIMARY_ON" },
+      { source: "release:2", target: "artist:3", kind: "PRIMARY_ON" },
+      { source: "artist:1", target: "artist:4", kind: "SIMILAR", score: 1 },
+    ],
+  );
+  const shown = new Set(showGraph(withoutNodes(graph, new Set(["release:2"])), DEFAULT_SHOW).nodes.map((item) => item.id));
+  assert.equal(keepRow(row({ type: "release", id: 2 }), graph, shown, DEFAULT_SHOW), false);
+  assert.equal(keepRow(row({ type: "artist", id: 3 }), graph, shown, DEFAULT_SHOW), false);
+  assert.equal(keepRow(row({ type: "artist", id: 4 }), graph, shown, DEFAULT_SHOW), true);
+  assert.equal(keepRow(row({ type: "artist", id: 1 }), graph, shown, DEFAULT_SHOW), true);
 });
 
 test("the list follows the graph, and a row the graph never drew follows its own flag", () => {

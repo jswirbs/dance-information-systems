@@ -1,6 +1,6 @@
 import { asNumber, asString, asStrings, withSession } from "../shared/db.js";
 import { catalog } from "./cypher.js";
-import { attachGraphThumbs } from "./images.js";
+import { attachGraphExtras } from "./graph.js";
 import type { EntityType, GraphLink, GraphLinkKind, GraphNode, GraphPayload, Seed } from "../shared/types.js";
 
 const CLUSTER_SLOTS = 3;
@@ -31,7 +31,7 @@ export async function expandAround(focus: Seed, present: Seed[], limit: number):
     seed: false,
     year: node.year,
   }));
-  await attachGraphThumbs(nodes);
+  await attachGraphExtras(nodes);
   return { nodes, links };
 }
 

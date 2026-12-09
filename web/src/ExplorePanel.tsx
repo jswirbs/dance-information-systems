@@ -4,7 +4,7 @@ import { Ellipsis } from "./ellipsis";
 import { NodeContextMenu, placeNodeMenu, type NodeMenuState } from "./nodeMenu";
 import { usePref } from "./prefs";
 import { LimitNote } from "./LimitNote";
-import { DEFAULT_SHOW, SHOW_PREF, keepRow, parseShow, serializeShow, showGraph, showLimited } from "./showGraph";
+import { DEFAULT_SHOW, SHOW_PREF, keepRow, mergeGraph, parseShow, serializeShow, showGraph, showLimited, withoutNodes } from "./showGraph";
 import { HoverTip, useDelayedTip, useOverflowTitle } from "./tooltip";
 import { ScrollList, Thumb } from "./ui";
 
@@ -26,6 +26,9 @@ export function ExplorePanel({
   onToggleSeed,
   onReplaceSeed,
   onStartPath,
+  onRemoveNode,
+  removed = EMPTY_REMOVED,
+  extra = EMPTY_EXTRA,
 }: {
   seeds: SearchHit[];
   mode: ExploreMode;
@@ -44,15 +47,21 @@ export function ExplorePanel({
   onToggleSeed?: (node: { entityType: EntityType; discogsId: number; name: string; seed: boolean }) => void;
   onReplaceSeed?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
   onStartPath?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
+  onRemoveNode?: (node: { entityType: EntityType; discogsId: number; name: string; seed: boolean }) => void;
+  removed?: ReadonlySet<string>;
+  /** Nodes added by expanding. The list uses the same neighborhood as the graph. */
+  extra?: GraphPayload;
 }) {
   const [menu, setMenu] = useState<NodeMenuState | null>(null);
   const listRef = useRef<HTMLUListElement>(null);
   const scrolledFor = useRef<string | null>(null);
   const [show] = usePref(SHOW_PREF, DEFAULT_SHOW, parseShow, serializeShow);
   const listed = useMemo(() => {
-    const shown = graph ? new Set(showGraph(graph, show).nodes.map((node) => node.id)) : null;
-    return rows.filter((row) => keepRow(row, graph, shown, show));
-  }, [rows, graph, show]);
+    const neighborhood = mergeGraph(graph, extra);
+    const visible = withoutNodes(neighborhood, removed);
+    const shown = graph ? new Set(showGraph(visible, show).nodes.map((node) => node.id)) : null;
+    return rows.filter((row) => keepRow(row, neighborhood, shown, show));
+  }, [rows, graph, extra, show, removed]);
   const closeMenu = useCallback(() => setMenu(null), []);
   useEffect(() => () => onHighlight?.(null), [onHighlight]);
   useEffect(() => {
@@ -88,6 +97,7 @@ export function ExplorePanel({
           replace: onReplaceSeed != null && !seed,
           explore: false,
           path: onStartPath != null,
+          remove: onRemoveNode != null && !seed,
         },
       ),
     );
@@ -215,6 +225,7 @@ export function ExplorePanel({
         onToggleSeed={onToggleSeed}
         onReplaceSeed={onReplaceSeed}
         onStartPath={onStartPath}
+        onRemoveNode={onRemoveNode}
       />
     </>
   );
@@ -270,3 +281,6 @@ function ScoreNote({ note }: { note: string }) {
 function formatScore(value: number): string {
   return String(Math.round(value * 1000) / 1000);
 }
+
+const EMPTY_REMOVED: ReadonlySet<string> = new Set();
+const EMPTY_EXTRA: GraphPayload = { nodes: [], links: [] };
