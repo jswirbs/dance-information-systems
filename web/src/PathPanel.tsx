@@ -370,7 +370,7 @@ function PlaylistRow({
         error={missing && !active ? playbackProblemMessage("release", "no_video") : null}
         onToggle={onToggle}
       />
-      <Thumb url={thumbUrl} name={track.releaseName} type="release" />
+      <Thumb url={thumbUrl} name={track.releaseName} type="release" id={track.releaseId} />
       <span className="playlist-copy">
         <strong>
           {track.artistId != null && track.artistName ? (

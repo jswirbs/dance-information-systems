@@ -17,7 +17,7 @@
   --shadow-up: 0 -2px 8px rgb(0 0 0 / 0.2);
   --scrim: linear-gradient(to bottom, rgb(255 255 255 / 0), var(--bg) 68%);
   --node-artist: #8c3d2f;
-  --node-label: #1e6a4a;
+  --node-label: #2a8860;
   --node-release: #2c4e7a;
   --node-fallback: #221c16;
   color: var(--fg);
@@ -35,7 +35,7 @@
   --shadow-up: 0 -2px 8px rgb(255 255 255 / 0.2);
   --scrim: linear-gradient(to bottom, rgb(0 0 0 / 0), var(--bg) 68%);
   --node-artist: #73c2d0;
-  --node-label: #e195b5;
+  --node-label: #d5779f;
   --node-release: #d3b185;
   --node-fallback: #dde3e9;
 }
@@ -50,7 +50,7 @@
 @property --divider { syntax: "<color>"; inherits: true; initial-value: #cccccc; }
 @property --danger { syntax: "<color>"; inherits: true; initial-value: #990000; }
 @property --node-artist { syntax: "<color>"; inherits: true; initial-value: #8c3d2f; }
-@property --node-label { syntax: "<color>"; inherits: true; initial-value: #1e6a4a; }
+@property --node-label { syntax: "<color>"; inherits: true; initial-value: #2a8860; }
 @property --node-release { syntax: "<color>"; inherits: true; initial-value: #2c4e7a; }
 @property --node-fallback { syntax: "<color>"; inherits: true; initial-value: #221c16; }
 

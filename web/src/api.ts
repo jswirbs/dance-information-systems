@@ -4,6 +4,8 @@ import type {
   ExploreMode,
   GraphPayload,
   EntitySummary,
+  ImageBatch,
+  ImageRequestNode,
   ImageResult,
   PathKind,
   PathPayload,
@@ -62,4 +64,5 @@ export const api = {
     ),
   playback: (type: EntityType, id: number) => getJson<PlaybackPayload>(`/api/entities/${type}/${id}/playback`),
   image: (type: EntityType, id: number) => postJson<ImageResult>(`/api/entities/${type}/${id}/image`, {}),
+  images: (nodes: ImageRequestNode[], priority = false) => postJson<ImageBatch>("/api/images", { nodes, ...(priority ? { priority: true } : {}) }),
 };

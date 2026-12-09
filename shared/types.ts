@@ -52,6 +52,7 @@ export type GraphNode = {
   name: string;
   seed: boolean;
   year?: number | null;
+  thumbUrl?: string | null;
 };
 
 export type GraphLinkKind =
@@ -229,6 +230,29 @@ export type ImageResult = {
   imageUrl: string | null;
   thumbUrl: string | null;
   fetched: boolean;
+};
+
+export type ImageRequestNode = {
+  type: EntityType;
+  id: number;
+  /** The stored URL failed to load. Clear it and fetch again. */
+  failed?: boolean;
+  /** On screen so releases can be grouped under it. Do not fetch this entity's own image. */
+  anchor?: boolean;
+};
+
+export type ImageNodeStatus = "ready" | "miss" | "pending" | "limited" | "unavailable";
+
+export type ImageNodeResult = {
+  type: EntityType;
+  id: number;
+  imageUrl: string | null;
+  thumbUrl: string | null;
+  status: ImageNodeStatus;
+};
+
+export type ImageBatch = {
+  images: ImageNodeResult[];
 };
 
 /** A release reduced to what playback needs. */

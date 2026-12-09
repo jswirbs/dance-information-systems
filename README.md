@@ -25,7 +25,7 @@ brew install yt-dlp
 
 Search hits are cached in `.cache/youtube-search.json`. If search starts failing, upgrade yt-dlp. This is for personal, local use.
 
-Cover images come from the Discogs API when a detail panel opens. Set `DISCOGS_TOKEN` in `.env` if you want them, however, the app runs without a token (just no images).
+The Discogs dump has no image elements. Covers and portraits are filled in from the Discogs API as an entity is shown, then kept until the next ingest or until that image URL fails. Set `DISCOGS_KEY` and `DISCOGS_SECRET` in `.env` (an application from the Discogs developer settings). A personal `DISCOGS_TOKEN` still works if the key is unset. Without either, the app still runs, just with no images. There is no up-front walk of the catalog.
 
 After the first setup, each session is:
 
@@ -66,3 +66,7 @@ pnpm ingest --data data
 Ingest connects to whatever is listening on port 7687 and replaces the graph in that database. It keeps electronic releases whose styles are listed in `config/styles.txt`, plus releases on a label in `config/seed-labels.txt`. Artists and labels are loaded from their own dumps, so aliases and sublabels exist even when no kept release mentions them.
 
 Run ingest again when you want to replace the catalog.
+
+## Discogs notice
+
+This application uses Discogs’ API but is not affiliated with, sponsored or endorsed by Discogs. ‘Discogs’ is a trademark of Zink Media, LLC.

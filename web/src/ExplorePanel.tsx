@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { EntityType, ExploreMode, GraphPayload, RelatedRow, SearchHit } from "../../shared/types";
 import { Ellipsis } from "./ellipsis";
 import { NodeContextMenu, placeNodeMenu, type NodeMenuState } from "./nodeMenu";
@@ -21,6 +21,7 @@ export function ExplorePanel({
   onRelated,
   onOpen,
   onHighlight,
+  hoverId = null,
   selectedId = null,
   onToggleSeed,
   onReplaceSeed,
@@ -38,12 +39,15 @@ export function ExplorePanel({
   onRelated: (type: EntityType) => void;
   onOpen: (type: EntityType, id: number) => void;
   onHighlight?: (id: string | null) => void;
+  hoverId?: string | null;
   selectedId?: string | null;
   onToggleSeed?: (node: { entityType: EntityType; discogsId: number; name: string; seed: boolean }) => void;
   onReplaceSeed?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
   onStartPath?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
 }) {
   const [menu, setMenu] = useState<NodeMenuState | null>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  const scrolledFor = useRef<string | null>(null);
   const [show] = usePref(SHOW_PREF, DEFAULT_SHOW, parseShow, serializeShow);
   const listed = useMemo(() => {
     const shown = graph ? new Set(showGraph(graph, show).nodes.map((node) => node.id)) : null;
@@ -51,6 +55,25 @@ export function ExplorePanel({
   }, [rows, graph, show]);
   const closeMenu = useCallback(() => setMenu(null), []);
   useEffect(() => () => onHighlight?.(null), [onHighlight]);
+  useEffect(() => {
+    if (!selectedId) {
+      scrolledFor.current = null;
+      return;
+    }
+    if (scrolledFor.current === selectedId) return;
+    const list = listRef.current;
+    const container = list?.closest<HTMLElement>(".rows-scroll-body");
+    if (!list || !container) return;
+    const row = list.querySelector<HTMLElement>(`[data-graph-id="${CSS.escape(selectedId)}"]`);
+    if (!row) return;
+    scrolledFor.current = selectedId;
+    if (container.matches(":hover")) return;
+    const delta =
+      row.getBoundingClientRect().top - container.getBoundingClientRect().top - (container.clientHeight - row.offsetHeight) / 2;
+    if (Math.abs(delta) < 2) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    container.scrollTo({ top: container.scrollTop + delta, behavior: reduced ? "auto" : "smooth" });
+  }, [selectedId, listed]);
   const showRelated = seeds.length > 0 || rows.length > 0;
 
   function openRowMenu(row: RelatedRow, x: number, y: number) {
@@ -139,6 +162,7 @@ export function ExplorePanel({
           {listed.length > 0 && (
             <ScrollList count={listed.length}>
               <ul
+                ref={listRef}
                 className="rows related-rows"
                 onPointerOver={(event) => {
                   const id = graphIdFrom(event.target);
@@ -150,30 +174,35 @@ export function ExplorePanel({
                   onHighlight?.(null);
                 }}
               >
-                {listed.map((row) => (
-                  <li
-                    key={`${row.type}:${row.id}`}
-                    data-graph-id={`${row.type}:${row.id}`}
-                    onContextMenu={(event) => {
-                      event.preventDefault();
-                      openRowMenu(row, event.clientX, event.clientY);
-                    }}
-                  >
-                    <button type="button" onClick={() => onOpen(row.type, row.id)}>
-                      <Thumb url={row.thumbUrl} name={row.name} type={row.type} />
-                      <span className="row-copy">
-                        <strong>
-                          <RowName name={row.name} />
-                          {mode === "related" && row.scoreNote && <ScoreMark value={row.score} note={row.scoreNote} />}
-                        </strong>
-                        <small>{row.reason}</small>
-                        {row.type === "release" && (
-                          <small className="meta">{[row.year, row.styles.slice(0, 3).join(", ")].filter(Boolean).join(" · ")}</small>
-                        )}
-                      </span>
-                    </button>
-                  </li>
-                ))}
+                {listed.map((row) => {
+                  const id = `${row.type}:${row.id}`;
+                  const className = [row.type, selectedId === id ? "on" : "", hoverId === id ? "hover" : ""].filter(Boolean).join(" ");
+                  return (
+                    <li
+                      key={id}
+                      className={className}
+                      data-graph-id={id}
+                      onContextMenu={(event) => {
+                        event.preventDefault();
+                        openRowMenu(row, event.clientX, event.clientY);
+                      }}
+                    >
+                      <button type="button" onClick={() => onOpen(row.type, row.id)}>
+                        <Thumb url={row.thumbUrl} name={row.name} type={row.type} id={row.id} />
+                        <span className="row-copy">
+                          <strong>
+                            <RowName name={row.name} />
+                            {mode === "related" && row.scoreNote && <ScoreMark value={row.score} note={row.scoreNote} />}
+                          </strong>
+                          <small>{row.reason}</small>
+                          {row.type === "release" && (
+                            <small className="meta">{[row.year, row.styles.slice(0, 3).join(", ")].filter(Boolean).join(" · ")}</small>
+                          )}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             </ScrollList>
           )}

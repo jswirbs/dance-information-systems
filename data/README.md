@@ -23,4 +23,4 @@ pnpm ingest --data data
 
 That replaces the local graph. `config/styles.txt` and `config/seed-labels.txt` decide which releases are stored. Artists and labels are loaded from their own dumps so aliases and sublabels exist even before a release mentions them.
 
-Cover files are not in the dump. Image URLs are filled later from the Discogs API when a detail panel opens, using `DISCOGS_TOKEN` in `.env`.
+The dump has no image element. Image URLs are filled later from the Discogs API as entities are opened, using `DISCOGS_KEY` and `DISCOGS_SECRET` in `.env`. They are kept until the next ingest, or until a stored URL fails. Nothing walks the catalog ahead of time.

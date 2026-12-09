@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP, RELATED_LIST_LIMIT } from "../../shared/constants";
-import type { AboutMention, EntityDetail, EntityType, GraphPayload, PathPayload, RelatedRow, SearchHit, Seed } from "../../shared/types";
+import type { AboutMention, EntityDetail, EntityType, GraphPayload, ImageNodeResult, PathPayload, RelatedRow, SearchHit, Seed } from "../../shared/types";
 import { ApiError, api } from "./api";
+import { imageKey, onImages, requestImages } from "./images";
 import { EMPTY_GROWTH, cachedDetail, exploreCache, pathCache, storeDetail, type GraphGrowth } from "./cache";
 import { ExplorePanel } from "./ExplorePanel";
 import { GraphView } from "./GraphView";
@@ -69,6 +70,7 @@ function stopsGraph(stops: Array<SearchHit | null>): GraphPayload | null {
       discogsId: stop.id,
       name: stop.name || "…",
       seed: true,
+      thumbUrl: stop.thumbUrl,
     })),
     links: [],
   };
@@ -84,6 +86,40 @@ function withStopNames(nav: NavState, payload: PathPayload): NavState {
   const b = namedStop(nav.path.b, payload);
   if (a === nav.path.a && b === nav.path.b) return nav;
   return { ...nav, path: { ...nav.path, a, b } };
+}
+
+function withThumb<T extends { thumbUrl: string | null }>(row: T, item: ImageNodeResult | undefined): T {
+  if (!item || item.status !== "ready") return row;
+  const thumbUrl = item.thumbUrl ?? item.imageUrl;
+  if (!thumbUrl || row.thumbUrl === thumbUrl) return row;
+  return { ...row, thumbUrl };
+}
+
+function withGraphThumbs(graph: GraphPayload | null, byKey: Map<string, ImageNodeResult>): GraphPayload | null {
+  if (!graph) return graph;
+  let changed = false;
+  const nodes = graph.nodes.map((node) => {
+    const item = byKey.get(imageKey(node.entityType, node.discogsId));
+    if (!item || item.status !== "ready") return node;
+    const thumbUrl = item.thumbUrl ?? item.imageUrl;
+    if (!thumbUrl || node.thumbUrl === thumbUrl) return node;
+    changed = true;
+    return { ...node, thumbUrl };
+  });
+  return changed ? { ...graph, nodes } : graph;
+}
+
+function withPathThumbs(payload: PathPayload | null, byKey: Map<string, ImageNodeResult>): PathPayload | null {
+  if (!payload) return payload;
+  const nodes = withGraphThumbs(payload, byKey);
+  let changed = nodes !== payload;
+  const rows = payload.rows.map((row) => {
+    const next = withThumb(row, byKey.get(imageKey(row.type, row.id)));
+    if (next !== row) changed = true;
+    return next;
+  });
+  if (!changed || !nodes) return payload;
+  return { ...payload, nodes: nodes.nodes, rows };
 }
 
 function namedStop(hit: SearchHit | null, payload: PathPayload): SearchHit | null {
@@ -105,8 +141,10 @@ export function App() {
   const [detail, setDetail] = useState<EntityDetail | null>(null);
   const [missing, setMissing] = useState<AboutMention | null>(null);
   const [detailEpoch, setDetailEpoch] = useState(0);
+  const [imageMisses, setImageMisses] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [listHoverId, setListHoverId] = useState<string | null>(null);
+  const [graphHoverId, setGraphHoverId] = useState<string | null>(null);
   const detailToken = useRef(0);
   const missingRef = useRef(false);
 
@@ -221,22 +259,11 @@ export function App() {
     setSelectedId(key);
     api
       .entity(requested.type, requested.id)
-      .then(async (record) => {
+      .then((record) => {
         if (token !== detailToken.current) return;
-        let next = record;
-        if (record.imageCount > 0 && !record.imageUrl && !record.thumbUrl) {
-          try {
-            const image = await api.image(requested.type, requested.id);
-            if (token !== detailToken.current) return;
-            if (image.imageUrl) next = { ...record, imageUrl: image.imageUrl, thumbUrl: image.thumbUrl };
-          } catch {
-            // The article is already showing. A missing image can wait for the next open.
-          }
-        }
-        if (token !== detailToken.current) return;
-        storeDetail(key, next);
-        setDetail(next);
-        setSelectedId(`${next.type}:${next.id}`);
+        storeDetail(key, record);
+        setDetail(record);
+        setSelectedId(`${record.type}:${record.id}`);
       })
       .catch((error) => {
         if (token !== detailToken.current) return;
@@ -254,6 +281,87 @@ export function App() {
       detailToken.current += 1;
     };
   }, [openKey, detailEpoch, navRef]);
+
+  const imageNeed = useMemo(() => {
+    const refs: { type: EntityType; id: number; imageUrl: string | null; thumbUrl: string | null }[] = [];
+    const seen = new Set<string>();
+    const add = (type: EntityType, id: number, imageUrl: string | null, thumbUrl: string | null) => {
+      const key = imageKey(type, id);
+      if (imageUrl || thumbUrl || imageMisses.has(key) || seen.has(key)) return;
+      seen.add(key);
+      refs.push({ type, id, imageUrl, thumbUrl });
+    };
+    if (detail && open && detailMatches(detail, open)) add(detail.type, detail.id, detail.imageUrl, detail.thumbUrl);
+    if (mode === "explore") {
+      for (const row of rows) add(row.type, row.id, null, row.thumbUrl);
+    }
+    if (mode === "path" && pathPayload) {
+      const thumbs = new Map(
+        pathPayload.nodes.filter((node) => node.entityType === "release").map((node) => [node.discogsId, node.thumbUrl ?? null]),
+      );
+      for (const track of pathPayload.tracks) add("release", track.releaseId, null, thumbs.get(track.releaseId) ?? null);
+    }
+    return refs;
+  }, [detail, imageMisses, mode, open, pathPayload, rows]);
+
+  useEffect(() => {
+    return onImages((items) => {
+      const byKey = new Map(items.map((item) => [imageKey(item.type, item.id), item]));
+      const misses = items.filter((item) => item.status === "miss" || item.status === "unavailable").map((item) => imageKey(item.type, item.id));
+      if (misses.length > 0) {
+        setImageMisses((current) => {
+          let next: Set<string> | null = null;
+          for (const key of misses) {
+            if (current.has(key)) continue;
+            next ??= new Set(current);
+            next.add(key);
+          }
+          return next ?? current;
+        });
+      }
+      setDetail((current) => {
+        if (!current) return current;
+        const item = byKey.get(imageKey(current.type, current.id));
+        if (!item || item.status !== "ready") return current;
+        if (current.imageUrl === item.imageUrl && current.thumbUrl === item.thumbUrl) return current;
+        const next = { ...current, imageUrl: item.imageUrl, thumbUrl: item.thumbUrl };
+        storeDetail(imageKey(current.type, current.id), next);
+        return next;
+      });
+      setRows((current) => {
+        const next = current.map((row) => withThumb(row, byKey.get(imageKey(row.type, row.id))));
+        if (next.every((row, index) => row === current[index])) return current;
+        const entry = exploreCache.get(exploreKeyRef.current);
+        if (entry) entry.rows = next;
+        return next;
+      });
+      setGraph((current) => {
+        const next = withGraphThumbs(current, byKey);
+        const entry = exploreCache.get(exploreKeyRef.current);
+        if (entry && next && next !== current) entry.graph = next;
+        return next;
+      });
+      setGrowth((current) => {
+        const extra = withGraphThumbs(current.extra, byKey);
+        if (!extra || extra === current.extra) return current;
+        const next = { ...current, extra };
+        const entry = exploreCache.get(exploreKeyRef.current);
+        if (entry) entry.growth = next;
+        return next;
+      });
+      setPathPayload((current) => withPathThumbs(current, byKey));
+    });
+  }, []);
+
+  useEffect(() => {
+    if (imageNeed.length === 0) return;
+    const controller = new AbortController();
+    void requestImages(
+      imageNeed.map((node) => ({ type: node.type, id: node.id })),
+      controller.signal,
+    );
+    return () => controller.abort();
+  }, [imageNeed]);
 
   useEffect(() => {
     if (seeds.length === 0) {
@@ -651,6 +759,7 @@ export function App() {
               }
               onOpen={openDetail}
               onHighlight={setListHoverId}
+              hoverId={graphHoverId ?? listHoverId}
               selectedId={selectedId}
               onToggleSeed={toggleSeed}
               onReplaceSeed={(node) => replaceSeed(nodeHit(node))}
@@ -693,6 +802,7 @@ export function App() {
               payload={graph}
               selectedId={selectedId}
               highlightId={listHoverId}
+              onHighlight={setGraphHoverId}
               nodeCap={nodeCap}
               onNodeCapChange={setNodeCap}
               onSelect={openDetail}

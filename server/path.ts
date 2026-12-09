@@ -772,6 +772,7 @@ async function toPayload(
     name: node.name,
     seed: terminals.has(keyOf(node)),
     year: node.year,
+    thumbUrl: node.thumbUrl,
   }));
   const links: GraphLink[] = walk.links.map((link) => ({
     source: keyOf(link.source),

@@ -30,7 +30,7 @@ const PALETTES: Record<ThemeName, ThemePalette> = {
     fg: "#000000",
     nodes: {
       artist: "#8c3d2f",
-      label: "#1e6a4a",
+      label: "#2a8860",
       release: "#2c4e7a",
       fallback: "#221c16",
     },
@@ -41,7 +41,7 @@ const PALETTES: Record<ThemeName, ThemePalette> = {
     fg: "#ffffff",
     nodes: {
       artist: "#73c2d0",
-      label: "#e195b5",
+      label: "#d5779f",
       release: "#d3b185",
       fallback: "#dde3e9",
     },

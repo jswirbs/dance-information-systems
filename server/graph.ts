@@ -5,6 +5,7 @@ import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload, Seed 
 import { catalog as listed, neoLabel } from "./cypher.js";
 import { packConnections, seedFullyPacked, type BridgedPiece, type CatalogPiece, type SeedCatalog } from "./packGraph.js";
 import { relatedDetailed, resolveSeed, uniqueSeeds, type DetailedRow } from "./queries.js";
+import { attachGraphThumbs } from "./images.js";
 import { bridgeReleases, CATALOG_CAP, newest, strongest } from "./rank.js";
 
 /** Connections draws the one-hop catalog. Related draws one neighborhood for the selected target. */
@@ -20,10 +21,13 @@ export async function graphFor(
   if (mode !== "connections") {
     const chosen = target && seeds.some((seed) => seed.type === target) ? target : seeds[0]!.type;
     const payload = await relatedGraph(seeds, chosen, cap);
-    return keepSeedComponent(payload.nodes, payload.links);
+    const kept = keepSeedComponent(payload.nodes, payload.links);
+    await attachGraphThumbs(kept.nodes);
+    return kept;
   }
   const { payload, catalogs } = await connectionsGraph(seeds, cap);
   const kept = keepSeedComponent(payload.nodes, payload.links);
+  await attachGraphThumbs(kept.nodes);
   const keptIds = new Set(kept.nodes.map((node) => node.id));
   const closedSeeds = catalogs
     .filter((catalog) => seedFullyPacked(catalog, keptIds, cap))

@@ -3,6 +3,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import ForceGraph2D, { type ForceGraphMethods } from "react-force-graph-2d";
 import { ThinkingOrb } from "thinking-orbs";
 import { api } from "./api";
+import { bitmapOf, bitmapSlow, requestBitmap, revealActive, revealAmount, subscribeBitmaps } from "./bitmaps";
+import { isImagePending, onImages, reportBrokenImage, requestImages, subscribeImagePending } from "./images";
 import { EMPTY_GROWTH, type GraphGrowth } from "./cache";
 import { orbGravity } from "./cursor";
 import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../../shared/constants";
@@ -18,6 +20,14 @@ import { onOpenGraphSettings } from "./graphSettings";
 import { THEME_MOTION_MS, readLivePalette, useTheme, type ThemePalette } from "./theme";
 
 type DrawNode = GraphNode & { x?: number; y?: number; vx?: number; vy?: number; fx?: number; fy?: number };
+type Shape = {
+  from: number;
+  to: number;
+  start: number;
+  liftFrom: number;
+  liftTo: number;
+  liftStart: number;
+};
 
 type SimLink = {
   source: string | DrawNode;
@@ -87,6 +97,15 @@ const LABEL_GAP = 4;
 // Hover hit circle, in graph units. Larger than the visible node so the pointer can
 // reach the play button without dropping the node.
 const NODE_HIT = 12;
+const IMAGES_PREF = "dis-graph-images";
+const IMAGE_DISC = 7;
+const IMAGE_SEED = 11;
+const SQUARE_GROW = 1.35;
+const HOVER_MIN_PX = 36;
+// Screen pixels. A white gap, then the type color, both outside the photo.
+const IMAGE_HAIRLINE = 1.25;
+const IMAGE_HALO = 3.5;
+const MORPH_MS = 180;
 const HOVER_CLEAR_MS = 48;
 // A finger held still on a node. Past the slop, the gesture is a drag.
 const HOLD_MENU_MS = 500;
@@ -100,6 +119,7 @@ export function GraphView({
   payload,
   selectedId,
   highlightId = null,
+  onHighlight,
   nodeCap,
   onNodeCapChange,
   onSelect,
@@ -122,6 +142,7 @@ export function GraphView({
   payload: GraphPayload | null;
   selectedId: string | null;
   highlightId?: string | null;
+  onHighlight?: (id: string | null) => void;
   nodeCap: number;
   onNodeCapChange: (value: number) => void;
   onSelect: (type: DrawNode["entityType"], id: number) => void;
@@ -163,8 +184,11 @@ export function GraphView({
   const [menu, setMenu] = useState<NodeMenuState | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [show, setShow] = usePref<GraphShow>(SHOW_PREF, DEFAULT_SHOW, parseShow, serializeShow);
+  const [imagesOn, setImagesOn] = usePref(IMAGES_PREF, true, parseImages, (value) => String(value));
   const [exploreLayout, setExploreLayout] = usePref<ExploreLayout>(LAYOUT_PREF, DEFAULT_LAYOUT, parseLayout, (value) => value);
   const [fading, setFading] = useState(false);
+  const [picturing, setPicturing] = useState(false);
+  const pictureRef = useRef(false);
   const [auraMoving, setAuraMoving] = useState(false);
   const auraMovingRef = useRef(false);
   const session = usePlayer().session;
@@ -190,11 +214,14 @@ export function GraphView({
   });
   const motionKey = useRef("");
   const closeSettings = useCallback(() => setOpen(false), []);
+  const shapes = useRef(new Map<string, Shape>());
+  const knownThumbs = useRef(new Map<string, string | null>());
   const resetSettings = useCallback(() => {
     setShow(DEFAULT_SHOW);
+    setImagesOn(true);
     if (layout !== "path") setExploreLayout(DEFAULT_LAYOUT);
     if (showNodeCap) onNodeCapChange(DEFAULT_NODE_CAP);
-  }, [layout, onNodeCapChange, setExploreLayout, setShow, showNodeCap]);
+  }, [layout, onNodeCapChange, setExploreLayout, setImagesOn, setShow, showNodeCap]);
 
   useEffect(() => {
     return onOpenGraphSettings(() => {
@@ -230,6 +257,8 @@ export function GraphView({
   const hoverRef = useRef<string | null>(null);
   // List hover, when that entity is actually drawn. Graph pointer hover still wins.
   const listedHover = useRef<string | null>(null);
+  const highlightReport = useRef(onHighlight);
+  highlightReport.current = onHighlight;
   const hoverLock = useRef(false);
   // Force-graph keeps the last pointer position, so a pointer that has left the frame
   // would otherwise keep the node under that stale point hovered.
@@ -299,7 +328,10 @@ export function GraphView({
     if (signature === store.signature && !layoutChanged) {
       for (const node of projected.nodes) {
         const cached = store.cache.get(node.id);
-        if (cached) cached.year = node.year ?? cached.year;
+        if (cached) {
+          cached.year = node.year ?? cached.year;
+          if (node.thumbUrl) cached.thumbUrl = node.thumbUrl;
+        }
       }
       return store.data;
     }
@@ -326,6 +358,44 @@ export function GraphView({
   useEffect(() => {
     if (auraLive || auraMoving) ref.current?.resumeAnimation();
   }, [auraLive, auraMoving]);
+
+  useEffect(() => {
+    ref.current?.resumeAnimation();
+  }, [imagesOn]);
+
+  useEffect(() => subscribeBitmaps(() => ref.current?.resumeAnimation()), []);
+
+  useEffect(() => subscribeImagePending(() => ref.current?.resumeAnimation()), []);
+
+  useEffect(() => {
+    return onImages((items) => {
+      let changed = false;
+      for (const item of items) {
+        const id = `${item.type}:${item.id}`;
+        if (item.status === "pending" || item.status === "limited") continue;
+        if (item.status !== "ready") {
+          if (knownThumbs.current.get(id) !== null) changed = true;
+          knownThumbs.current.set(id, null);
+          continue;
+        }
+        const url = item.thumbUrl ?? item.imageUrl;
+        knownThumbs.current.set(id, url);
+        const node = graphStore.current.cache.get(id);
+        if (node && url) node.thumbUrl = url;
+        changed = true;
+      }
+      if (changed) ref.current?.resumeAnimation();
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!imagesOn || data.nodes.length === 0) return;
+    const nodes = graphImageNodes(data.nodes, knownThumbs.current);
+    if (nodes.length === 0) return;
+    const controller = new AbortController();
+    void requestImages(nodes, controller.signal, true);
+    return () => controller.abort();
+  }, [data.nodes, imagesOn]);
 
   useEffect(() => {
     const frame = frameRef.current;
@@ -465,9 +535,18 @@ export function GraphView({
   const prepareLabels = useCallback(
     (context: CanvasRenderingContext2D, scale: number) => {
       paletteRef.current = readLivePalette();
-      const hover = activeLayout === "path" ? null : hoverRef.current;
-      const moving = easeHover(data.nodes, data.links, hover, selectedId, nodeAlpha.current, linkAlpha.current, fadeClock);
-      labelIds.current = activeLayout === "path" ? null : chooseLabels(data.nodes, data.links, hover, selectedId, scale, context);
+      const hover = hoverRef.current;
+      // Pathfinder keeps every node solid. Hover still grows the node into a square.
+      const highlight = activeLayout === "path" ? null : hover;
+      const now = performance.now();
+      const morphing = advanceShapes(data.nodes, imagesOn, hover, selectedId, shapes.current, now);
+      const moving = easeHover(data.nodes, data.links, highlight, selectedId, nodeAlpha.current, linkAlpha.current, fadeClock) || morphing;
+      const picturingNow = imagesOn && pictureBusy(data.nodes, knownThumbs.current);
+      if (picturingNow !== pictureRef.current) {
+        pictureRef.current = picturingNow;
+        setPicturing(picturingNow);
+      }
+      labelIds.current = activeLayout === "path" ? null : chooseLabels(data.nodes, data.links, highlight, selectedId, scale, context, imagesOn);
       stepAura(aura.current, performance.now());
       const glowMoving = auraBusy(aura.current);
       if (glowMoving !== auraMovingRef.current) {
@@ -479,16 +558,42 @@ export function GraphView({
         setFading(moving);
       }
     },
-    [activeLayout, data.nodes, data.links, selectedId],
+    [activeLayout, data.nodes, data.links, imagesOn, selectedId],
   );
 
   const paintNode = useCallback(
     (node: DrawNode, context: CanvasRenderingContext2D, scale: number) => {
       const alpha = nodeAlpha.current.get(node.id) ?? 1;
       const hovered = activeLayout !== "path" && hoverRef.current === node.id;
-      drawNode(node, context, scale, node.id === selectedId, hovered, alpha, nowPlaying.current.nodes.has(node.id), aura.current, paletteRef.current);
+      const now = performance.now();
+      const progress = imagesOn ? shapeNow(shapes.current, node.id, now) : 0;
+      const lift = imagesOn ? liftNow(shapes.current, node.id, now) : 0;
+      const url = thumbUrlOf(node, knownThumbs.current);
+      const knownMiss = knownThumbs.current.has(node.id) && knownThumbs.current.get(node.id) == null;
+      let bitmap: HTMLImageElement | null = null;
+      let waiting = false;
+      let reveal = 1;
+      if (imagesOn && url) {
+        const hit = bitmapOf(url);
+        if (hit instanceof HTMLImageElement) {
+          bitmap = hit;
+          reveal = revealAmount(url, now);
+        } else if (hit === "error") {
+          if (!brokenUrls.has(url)) {
+            brokenUrls.add(url);
+            reportBrokenImage(node.entityType, node.discogsId, url);
+            knownThumbs.current.set(node.id, null);
+          }
+        } else if (!bitmapSlow(url, now)) {
+          requestBitmap(url);
+          waiting = true;
+        }
+      } else if (imagesOn && !knownMiss && isImagePending(node.entityType, node.discogsId)) {
+        waiting = true;
+      }
+      drawNode(node, context, scale, node.id === selectedId, hovered, alpha, nowPlaying.current.nodes.has(node.id), aura.current, paletteRef.current, imagesOn, progress, lift, bitmap, waiting, reveal, now);
     },
-    [activeLayout, selectedId],
+    [activeLayout, imagesOn, selectedId],
   );
 
   const paintLabels = useCallback(
@@ -500,9 +605,18 @@ export function GraphView({
       // The hovered name paints above its neighbors, and those above every other name,
       // so a force-shown label stays readable where names overlap.
       labeled.sort((a, b) => labelRank(a, hover, selectedId, highlighted) - labelRank(b, hover, selectedId, highlighted));
-      for (const node of labeled) drawLabel(node, context, scale, nodeAlpha.current.get(node.id) ?? 1, paletteRef.current.fg);
+      if (imagesOn && hover) {
+        const cover = data.nodes.find((node) => node.id === hover);
+        if (cover) paintNode(cover, context, scale);
+      }
+      for (const node of labeled) {
+        const now = performance.now();
+        const progress = imagesOn ? shapeNow(shapes.current, node.id, now) : 0;
+        const lift = imagesOn ? liftNow(shapes.current, node.id, now) : 0;
+        drawLabel(node, context, scale, nodeAlpha.current.get(node.id) ?? 1, paletteRef.current.fg, outerHalf(node, imagesOn, progress, lift, scale));
+      }
     },
-    [data.links, data.nodes, selectedId],
+    [data.links, data.nodes, imagesOn, paintNode, selectedId],
   );
 
   useEffect(() => {
@@ -522,7 +636,11 @@ export function GraphView({
       const graph = ref.current;
       if (!play || !graph || node.x == null || node.y == null || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return;
       const point = graph.graph2ScreenCoords(node.x, node.y);
-      const radius = (node.seed ? 8 : 5) * graph.zoom();
+      const zoom = graph.zoom();
+      const now = performance.now();
+      const progress = imagesOn ? shapeNow(shapes.current, node.id, now) : 0;
+      const lift = imagesOn ? liftNow(shapes.current, node.id, now) : 0;
+      const radius = outerHalf(node, imagesOn, progress, lift, zoom) * zoom;
       const gap = LABEL_GAP * graph.zoom();
       play.style.left = `${point.x - radius - gap - PLAY_BUTTON}px`;
       play.style.top = `${point.y - PLAY_BUTTON / 2}px`;
@@ -541,7 +659,7 @@ export function GraphView({
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [hoverNode]);
+  }, [hoverNode, imagesOn]);
 
   function cancelHoverClear() {
     if (hoverClear.current != null) window.clearTimeout(hoverClear.current);
@@ -588,7 +706,7 @@ export function GraphView({
     if (!graph || !canvas) return false;
     const dist = pointerDist(clientX, clientY, node, canvas.getBoundingClientRect());
     if (dist == null) return false;
-    const reach = NODE_HIT * graph.zoom();
+    const reach = hitReach(node, graph.zoom(), imagesOn, shapes.current, hoverRef.current, selectedId);
     return dist <= reach * reach;
   }
 
@@ -599,13 +717,13 @@ export function GraphView({
     const canvas = frameRef.current?.querySelector("canvas");
     if (!graph || !canvas) return null;
     const origin = canvas.getBoundingClientRect();
-    const reach = NODE_HIT * graph.zoom();
-    const reachSq = reach * reach;
     let best: DrawNode | null = null;
-    let bestDist = reachSq;
+    let bestDist = Infinity;
+    const zoom = graph.zoom();
     for (const node of graphStore.current.data.nodes) {
       const dist = pointerDist(clientX, clientY, node, origin);
-      if (dist == null || dist > bestDist) continue;
+      const reach = hitReach(node, zoom, imagesOn, shapes.current, hoverRef.current, selectedId);
+      if (dist == null || dist > reach * reach || dist >= bestDist) continue;
       best = node;
       bestDist = dist;
     }
@@ -675,10 +793,9 @@ export function GraphView({
     hoverRef.current = node.id;
     setHoverNode((current) => (current?.id === node.id ? current : node));
     if (same) return;
-    if (layoutRef.current !== "path") {
-      fadeClock.current = 0;
-      setFading(true);
-    }
+    highlightReport.current?.(node.id);
+    fadeClock.current = 0;
+    setFading(true);
   }
 
   // Same neighbor fade as a hovered node, without the play button that follows the pointer.
@@ -702,10 +819,9 @@ export function GraphView({
     }
     hoverRef.current = null;
     setHoverNode(null);
-    if (layoutRef.current !== "path") {
-      fadeClock.current = 0;
-      setFading(true);
-    }
+    fadeClock.current = 0;
+    setFading(true);
+    highlightReport.current?.(null);
   }
 
   useEffect(() => {
@@ -1013,6 +1129,10 @@ export function GraphView({
                 <p className="graph-cap-count">{data.nodes.length} shown</p>
               </div>
             )}
+            <label>
+              <input type="checkbox" checked={imagesOn} onChange={() => setImagesOn((current) => !current)} />
+              <span>Node images</span>
+            </label>
             <fieldset>
               <legend>Nodes / connections shown</legend>
               {SHOW_FIELDS.map((field) => {
@@ -1054,7 +1174,7 @@ export function GraphView({
             nodeId="id"
             cooldownTicks={activeLayout === "rings" ? 130 : 68}
             d3AlphaDecay={0.032}
-            autoPauseRedraw={!fading && !auraLive && !auraMoving && !blending}
+            autoPauseRedraw={!fading && !auraLive && !auraMoving && !blending && !picturing}
             nodeLabel={activeLayout === "path" ? () => "" : (node) => nodePhrase(node as DrawNode)}
             linkLabel={(link) => linkPhrase(link as SimLink)}
             linkColor={(link) => linkPaint(link as SimLink, linkPresence(link as SimLink, linkAlpha.current), paletteRef.current.ink)}
@@ -1085,20 +1205,26 @@ export function GraphView({
               const drawn = node as DrawNode;
               const x = drawn.x ?? 0;
               const y = drawn.y ?? 0;
-              const radius = drawn.seed ? 8 : 5;
               const scaleSafe = Math.max(scale, 0.01);
+              const live = imagesOn ? shapeNow(shapes.current, drawn.id, performance.now()) : 0;
+              const liveLift = imagesOn ? liftNow(shapes.current, drawn.id, performance.now()) : 0;
+              const hovered = drawn.id === hoverRef.current;
+              const progress = imagesOn && (hovered || drawn.id === selectedId) ? 1 : live;
+              const lift = imagesOn && hovered ? 1 : liveLift;
+              const radius = outerHalf(drawn, imagesOn, progress, lift, scaleSafe);
+              const hit = Math.max(NODE_HIT, progress > 0.001 ? radius * Math.SQRT2 : radius);
               const button = PLAY_BUTTON / scaleSafe;
               context.fillStyle = color;
               context.beginPath();
-              context.arc(x, y, NODE_HIT, 0, Math.PI * 2);
+              context.arc(x, y, hit, 0, Math.PI * 2);
               // A bridge to the play button, which sits just left of the circle. The button
               // itself is HTML, so the hit area only has to meet its right edge.
               const edge = radius + LABEL_GAP;
-              if (edge > NODE_HIT) context.rect(x - edge, y - button / 2, edge - NODE_HIT, button);
+              if (edge > hit) context.rect(x - edge, y - button / 2, edge - hit, button);
               // A bridge down to the expand button, which sits just below the circle.
               if (layout !== "path") {
                 const below = edge + button;
-                if (below > NODE_HIT) context.rect(x - button / 2, y + NODE_HIT, button, below - NODE_HIT);
+                if (below > hit) context.rect(x - button / 2, y + hit, button, below - hit);
               }
               context.fill();
             }}
@@ -1229,6 +1355,7 @@ function takeNode(node: GraphNode, cache: Map<string, DrawNode>): { node: DrawNo
   existing.name = node.name;
   existing.seed = node.seed;
   existing.year = node.year ?? existing.year;
+  if (node.thumbUrl) existing.thumbUrl = node.thumbUrl;
   existing.vx = 0;
   existing.vy = 0;
   return { node: existing, wasSeed };
@@ -1873,7 +2000,8 @@ function linkPresence(link: SimLink, alphas: Map<string, number>): number {
 }
 
 function linkPaint(link: SimLink, presence: number, ink: readonly [number, number, number]): string {
-  const full = link.kind === "SIMILAR" ? 0.85 : 0.35;
+  // Similar links stay darker than the other edges, short of the label ink.
+  const full = link.kind === "SIMILAR" ? 0.72 : 0.35;
   const opacity = 0.05 + (full - 0.05) * presence;
   const [r, g, b] = ink;
   return `rgba(${r},${g},${b},${opacity})`;
@@ -2102,6 +2230,7 @@ function chooseLabels(
   selectedId: string | null,
   scale: number,
   context: CanvasRenderingContext2D,
+  images: boolean,
 ): Set<string> {
   const fontSize = LABEL_FONT / Math.max(scale, 0.01);
   context.font = `${fontSize}px sans-serif`;
@@ -2120,7 +2249,7 @@ function chooseLabels(
     const must = node.id === hoverId || (!hoverId && (node.id === selectedId || node.seed));
     const width = Math.max(context.measureText(node.name).width, node.name.length * fontSize * 0.5);
     const height = fontSize * 1.15;
-    const radius = node.seed ? 8 : 5;
+    const radius = images ? outerHalf(node, true, 0, 0, scale) : node.seed ? 8 : 5;
     const box = { x: (node.x ?? 0) + radius + LABEL_GAP, y: (node.y ?? 0) - height / 2, w: width, h: height };
     if (must || !boxes.some((other) => overlaps(box, other, pad))) {
       shown.add(node.id);
@@ -2345,21 +2474,51 @@ function drawNode(
   playing: boolean,
   aura: Aura,
   palette: ThemePalette,
+  images: boolean,
+  progress: number,
+  lift: number,
+  bitmap: HTMLImageElement | null,
+  waiting: boolean,
+  reveal: number,
+  now: number,
 ) {
   const x = node.x ?? 0;
   const y = node.y ?? 0;
-  const radius = node.seed ? 8 : 5;
+  const half = drawnHalf(node, images, progress, lift, scale);
   const color = nodeColor(palette, node.entityType);
   context.save();
-  if (playing) paintNodeAura(context, x, y, radius, color, alpha, aura);
+  if (playing) paintNodeAura(context, x, y, images ? outerHalf(node, true, progress, lift, scale) : half, color, alpha, aura);
   context.globalAlpha = alpha;
-  context.beginPath();
-  context.arc(x, y, radius, 0, Math.PI * 2);
-  context.fillStyle = color;
-  context.fill();
-  if (selected || hovered) {
+  if (images) {
+    traceShape(context, x, y, half, progress);
+    context.save();
+    context.clip();
+    context.fillStyle = "#ffffff";
+    context.fillRect(x - half, y - half, half * 2, half * 2);
+    if (bitmap && reveal >= 1) drawFittedImage(context, bitmap, x, y, half * 2, progress);
+    else if (bitmap) drawRevealingImage(context, bitmap, x, y, half, progress, reveal, color, alpha, now, scale, unitHash(node.id));
+    else if (waiting) drawMosaic(context, x, y, half, color, alpha, now, scale, unitHash(node.id));
+    else drawInitial(context, node.name, x, y, half);
+    context.restore();
+    const hairline = IMAGE_HAIRLINE / scale;
+    const halo = IMAGE_HALO / scale;
+    context.lineJoin = "round";
+    traceShape(context, x, y, half + hairline + halo / 2, progress);
+    context.lineWidth = halo;
+    context.strokeStyle = color;
+    context.stroke();
+    traceShape(context, x, y, half + hairline / 2, progress);
+    context.lineWidth = hairline;
+    context.strokeStyle = "#ffffff";
+    context.stroke();
+  } else {
     context.beginPath();
-    context.arc(x, y, radius, 0, Math.PI * 2);
+    context.arc(x, y, half, 0, Math.PI * 2);
+    context.fillStyle = color;
+    context.fill();
+  }
+  if ((selected || hovered) && !images) {
+    traceShape(context, x, y, half, progress);
     context.lineWidth = 2 / scale;
     // A selected node keeps the solid ring. Hover is the same ring, faded, so it reads apart from its neighbors.
     context.strokeStyle = selected ? palette.fg : rgba(palette.fg, HOVER_RING_ALPHA);
@@ -2368,11 +2527,10 @@ function drawNode(
   context.restore();
 }
 
-function drawLabel(node: DrawNode, context: CanvasRenderingContext2D, scale: number, alpha: number, fg: string) {
+function drawLabel(node: DrawNode, context: CanvasRenderingContext2D, scale: number, alpha: number, fg: string, radius: number) {
   const x = node.x;
   const y = node.y;
   if (x == null || y == null || !Number.isFinite(x) || !Number.isFinite(y)) return;
-  const radius = node.seed ? 8 : 5;
   context.save();
   context.globalAlpha = alpha;
   const fontSize = LABEL_FONT / scale;
@@ -2383,3 +2541,276 @@ function drawLabel(node: DrawNode, context: CanvasRenderingContext2D, scale: num
   context.fillText(node.name, x + radius + LABEL_GAP, y);
   context.restore();
 }
+
+function parseImages(raw: string): boolean | null {
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return null;
+}
+
+function restRadius(node: { seed: boolean }, images: boolean): number {
+  if (!images) return node.seed ? 8 : 5;
+  return node.seed ? IMAGE_SEED : IMAGE_DISC;
+}
+
+function drawnHalf(node: { seed: boolean }, images: boolean, progress: number, lift: number, scale: number): number {
+  const rest = restRadius(node, images);
+  if (!images) return rest;
+  const grown = rest * SQUARE_GROW;
+  const base = rest + (grown - rest) * progress;
+  const floor = HOVER_MIN_PX / 2 / Math.max(scale, 0.01);
+  return base + Math.max(0, floor - grown) * lift;
+}
+
+function outerHalf(node: { seed: boolean }, images: boolean, progress: number, lift: number, scale: number): number {
+  const half = drawnHalf(node, images, progress, lift, scale);
+  if (!images) return half;
+  return half + (IMAGE_HAIRLINE + IMAGE_HALO) / Math.max(scale, 0.01);
+}
+
+function drawInitial(context: CanvasRenderingContext2D, name: string, x: number, y: number, half: number) {
+  const letter = name.trim().slice(0, 1);
+  if (!letter) return;
+  context.fillStyle = "#000000";
+  context.font = `${Math.max(half * 0.9, 1)}px sans-serif`;
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  context.fillText(letter, x, y);
+}
+
+function shapeSample(from: number, to: number, start: number, now: number): number {
+  const span = Math.min(1, Math.max(0, (now - start) / MORPH_MS));
+  return from + (to - from) * span;
+}
+
+function shapeNow(shapes: Map<string, Shape>, id: string, now: number): number {
+  const shape = shapes.get(id);
+  return shape ? shapeSample(shape.from, shape.to, shape.start, now) : 0;
+}
+
+function liftNow(shapes: Map<string, Shape>, id: string, now: number): number {
+  const shape = shapes.get(id);
+  return shape ? shapeSample(shape.liftFrom, shape.liftTo, shape.liftStart, now) : 0;
+}
+
+function thumbUrlOf(node: DrawNode, known: Map<string, string | null>): string | null {
+  if (known.has(node.id)) return known.get(node.id) ?? null;
+  return node.thumbUrl ?? null;
+}
+
+function advanceShapes(
+  nodes: DrawNode[],
+  images: boolean,
+  hoverId: string | null,
+  selectedId: string | null,
+  shapes: Map<string, Shape>,
+  now: number,
+): boolean {
+  let moving = false;
+  const seen = new Set<string>();
+  for (const node of nodes) {
+    seen.add(node.id);
+    const shapeTarget = images && (node.id === hoverId || node.id === selectedId) ? 1 : 0;
+    const liftTarget = images && node.id === hoverId ? 1 : 0;
+    const current = shapes.get(node.id);
+    const shapeValue = current ? shapeSample(current.from, current.to, current.start, now) : 0;
+    const liftValue = current ? shapeSample(current.liftFrom, current.liftTo, current.liftStart, now) : 0;
+    const shape: Shape = current ?? {
+      from: shapeValue,
+      to: shapeValue,
+      start: now,
+      liftFrom: liftValue,
+      liftTo: liftValue,
+      liftStart: now,
+    };
+    if (Math.abs(shape.to - shapeTarget) > 0.001) {
+      shape.from = shapeValue;
+      shape.to = shapeTarget;
+      shape.start = now;
+    }
+    if (Math.abs(shape.liftTo - liftTarget) > 0.001) {
+      shape.liftFrom = liftValue;
+      shape.liftTo = liftTarget;
+      shape.liftStart = now;
+    }
+    const shapeNext = shapeSample(shape.from, shape.to, shape.start, now);
+    const liftNext = shapeSample(shape.liftFrom, shape.liftTo, shape.liftStart, now);
+    if (Math.abs(shapeNext - shapeTarget) > 0.02 || Math.abs(liftNext - liftTarget) > 0.02) moving = true;
+    else {
+      shape.from = shapeTarget;
+      shape.to = shapeTarget;
+      shape.liftFrom = liftTarget;
+      shape.liftTo = liftTarget;
+    }
+    shapes.set(node.id, shape);
+  }
+  for (const id of shapes.keys()) if (!seen.has(id)) shapes.delete(id);
+  return moving;
+}
+
+function graphImageNodes(
+  nodes: DrawNode[],
+  known: Map<string, string | null>,
+): { type: "artist" | "label" | "release"; id: number; anchor?: boolean }[] {
+  const fetch: { type: "artist" | "label" | "release"; id: number; anchor?: boolean }[] = [];
+  const anchors: { type: "artist" | "label" | "release"; id: number; anchor?: boolean }[] = [];
+  let releases = false;
+  for (const node of nodes) {
+    const knownMiss = known.has(node.id) && !known.get(node.id);
+    const url = thumbUrlOf(node, known);
+    if (!url && !knownMiss) {
+      fetch.push({ type: node.entityType, id: node.discogsId });
+      if (node.entityType === "release") releases = true;
+      continue;
+    }
+    if (node.entityType !== "release") anchors.push({ type: node.entityType, id: node.discogsId, anchor: true });
+  }
+  if (releases) fetch.push(...anchors);
+  return fetch;
+}
+
+function hitReach(node: DrawNode, zoom: number, images: boolean, shapes: Map<string, Shape>, hoverId: string | null, selectedId: string | null): number {
+  const live = images ? shapeNow(shapes, node.id, performance.now()) : 0;
+  const liveLift = images ? liftNow(shapes, node.id, performance.now()) : 0;
+  const hovered = node.id === hoverId;
+  const progress = images && (hovered || node.id === selectedId) ? 1 : live;
+  const lift = images && hovered ? 1 : liveLift;
+  const half = outerHalf(node, images, progress, lift, zoom);
+  const cover = progress > 0.001 ? half * Math.SQRT2 : half;
+  return Math.max(NODE_HIT, cover) * zoom;
+}
+
+function traceShape(context: CanvasRenderingContext2D, x: number, y: number, half: number, progress: number) {
+  context.beginPath();
+  if (progress <= 0.001) {
+    context.arc(x, y, half, 0, Math.PI * 2);
+    return;
+  }
+  context.roundRect(x - half, y - half, half * 2, half * 2, Math.max(0, half * (1 - progress)));
+}
+
+function pictureBusy(nodes: DrawNode[], known: Map<string, string | null>): boolean {
+  const now = performance.now();
+  for (const node of nodes) {
+    const url = thumbUrlOf(node, known);
+    if (!url) {
+      if (isImagePending(node.entityType, node.discogsId)) return true;
+      continue;
+    }
+    const hit = bitmapOf(url);
+    if (hit == null) {
+      if (!bitmapSlow(url, now)) return true;
+      continue;
+    }
+    if (hit instanceof HTMLImageElement && revealActive(url, now)) return true;
+  }
+  return false;
+}
+
+function cellRank(col: number, row: number, salt: number): number {
+  const n = Math.sin(col * 127.1 + row * 311.7 + salt * 74.7) * 43758.5453;
+  return n - Math.floor(n);
+}
+
+function easeOutCubic(t: number): number {
+  const u = 1 - Math.min(1, Math.max(0, t));
+  return 1 - u * u * u;
+}
+
+const MOSAIC = ["#e4e4e4", "#111111"];
+
+function drawMosaic(
+  context: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  half: number,
+  color: string,
+  alpha: number,
+  now: number,
+  scale: number,
+  seed: number,
+) {
+  const safe = Math.max(scale, 0.01);
+  const cell = (4 + seed * 2.5) / safe;
+  const cols = Math.max(1, Math.ceil((half * 2) / cell));
+  const left = x - half;
+  const top = y - half;
+  const shiftX = Math.floor(seed * 19);
+  const shiftY = Math.floor(((seed * 7.3) % 1) * 19);
+  const bucket = Math.floor(now / 180) + Math.floor(seed * 8);
+  const pad = 0.6 / safe;
+  context.save();
+  for (let row = 0; row < cols; row++) {
+    for (let col = 0; col < cols; col++) {
+      const n = cellRank(col + shiftX, row + shiftY, bucket);
+      if (n > 0.72) continue;
+      context.globalAlpha = alpha * (0.45 + (n % 0.4));
+      context.fillStyle = n > 0.45 ? color : MOSAIC[n > 0.22 ? 0 : 1];
+      context.fillRect(left + col * cell, top + row * cell, cell + pad, cell + pad);
+    }
+  }
+  context.restore();
+}
+
+function drawRevealingImage(
+  context: CanvasRenderingContext2D,
+  image: HTMLImageElement,
+  x: number,
+  y: number,
+  half: number,
+  progress: number,
+  reveal: number,
+  color: string,
+  alpha: number,
+  now: number,
+  scale: number,
+  seed: number,
+) {
+  drawMosaic(context, x, y, half, color, alpha, now, scale, seed);
+  const eased = easeOutCubic(reveal);
+  if (eased <= 0) return;
+  const safe = Math.max(scale, 0.01);
+  const cell = (4 + seed * 2.5) / safe;
+  const cols = Math.max(1, Math.ceil((half * 2) / cell));
+  const left = x - half;
+  const top = y - half;
+  const pad = 0.6 / safe;
+  const shiftX = Math.floor(seed * 19);
+  const shiftY = Math.floor(((seed * 7.3) % 1) * 19);
+  // 0–3 grow in from a corner. 4 grows out from the middle.
+  const origin = Math.floor(seed * 5);
+  context.save();
+  context.beginPath();
+  let any = false;
+  for (let row = 0; row < cols; row++) {
+    for (let col = 0; col < cols; col++) {
+      const nx = cols <= 1 ? 0 : col / (cols - 1);
+      const ny = cols <= 1 ? 0 : row / (cols - 1);
+      const corner =
+        origin === 4
+          ? Math.hypot(nx - 0.5, ny - 0.5) / Math.SQRT1_2
+          : Math.hypot(origin % 2 === 1 ? 1 - nx : nx, origin >= 2 && origin !== 4 ? 1 - ny : ny) / Math.SQRT2;
+      const jitter = cellRank(col + shiftX, row + shiftY, 1 + Math.floor(seed * 23));
+      if (corner * 0.75 + jitter * 0.25 > eased) continue;
+      context.rect(left + col * cell, top + row * cell, cell + pad, cell + pad);
+      any = true;
+    }
+  }
+  if (any) {
+    context.clip();
+    drawFittedImage(context, image, x, y, half * 2, progress);
+  }
+  context.restore();
+}
+
+function drawFittedImage(context: CanvasRenderingContext2D, image: HTMLImageElement, x: number, y: number, size: number, progress: number) {
+  const width = image.naturalWidth || image.width;
+  const height = image.naturalHeight || image.height;
+  if (!width || !height) return;
+  const cover = Math.max(size / width, size / height);
+  const contain = Math.min(size / width, size / height);
+  const fitted = cover + (contain - cover) * progress;
+  context.drawImage(image, x - (width * fitted) / 2, y - (height * fitted) / 2, width * fitted, height * fitted);
+}
+
+const brokenUrls = new Set<string>();

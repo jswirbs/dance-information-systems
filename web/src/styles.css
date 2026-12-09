@@ -213,8 +213,29 @@ main {
 
 .hits small, .rows small { display: block; }
 
-.related-rows .row-copy { flex: 1; min-width: 0; }
-.related-rows strong { min-width: 0; }
+.related-rows .row-copy { position: relative; flex: 1; min-width: 0; }
+.related-rows strong { min-width: 0; font-weight: normal; }
+.related-rows > li > button {
+  align-items: flex-start;
+  /* 3px bar, then the same 8px gap before the cover. */
+  padding-left: 11px;
+}
+.related-rows .row-copy::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  /* Cover is 36px, with an 8px flex gap and 8px left of that before the bar. */
+  left: calc(-1 * (8px + 36px + 8px + 3px));
+  background: var(--node-fallback);
+}
+.related-rows > li.artist .row-copy::before { background: var(--node-artist); }
+.related-rows > li.label .row-copy::before { background: var(--node-label); }
+.related-rows > li.release .row-copy::before { background: var(--node-release); }
+.related-rows > li.hover .row-name,
+.related-rows > li.hover .row-copy > small { font-style: italic; }
+.related-rows > li.on .row-name { font-weight: bold; }
 .row-name {
   min-width: 0;
   overflow: hidden;
@@ -529,16 +550,29 @@ main {
 .thumb {
   width: 36px;
   height: 36px;
-  object-fit: cover;
   flex: none;
   display: block;
 }
 .detail-image {
+  position: relative;
   width: 72px;
   height: 72px;
+  margin-left: 11px;
   flex: none;
   display: block;
 }
+.detail-image::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -11px;
+  width: 3px;
+  background: var(--node-fallback);
+}
+.detail-image.artist::before { background: var(--node-artist); }
+.detail-image.label::before { background: var(--node-label); }
+.detail-image.release::before { background: var(--node-release); }
 .image-load-box { display: block; width: 100%; height: 100%; }
 .loading-note { font-style: italic; }
 .ellipsis {
@@ -568,6 +602,20 @@ main {
 }
 
 .placeholder.large { width: 72px; height: 72px; font-size: 24px; }
+.thumb > img,
+.detail-image > img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.thumb > .placeholder,
+.detail-image > .placeholder {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+}
+.entity-reveal { width: 100%; height: 100%; display: block; }
 
 .detail {
   margin-top: 16px;
@@ -593,6 +641,9 @@ main {
 }
 .detail-copy .eyebrow,
 .detail-actions { margin: 0; line-height: 24px; }
+.detail-copy .eyebrow.artist { color: var(--node-artist); }
+.detail-copy .eyebrow.label { color: var(--node-label); }
+.detail-copy .eyebrow.release { color: var(--node-release); }
 .detail-tools {
   display: flex;
   align-items: flex-start;
@@ -632,7 +683,6 @@ main {
   white-space: nowrap;
   font: inherit;
 }
-.detail-head img { width: 72px; height: 72px; object-fit: cover; }
 .detail h2 { margin: 0; font-size: 20px; font-weight: normal; line-height: 24px; }
 
 .facts {

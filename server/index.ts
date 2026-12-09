@@ -2,10 +2,10 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../shared/constants.js";
-import type { EntityType, ExploreMode, PathKind, Seed } from "../shared/types.js";
+import type { EntityType, ExploreMode, ImageRequestNode, PathKind, Seed } from "../shared/types.js";
 import { expandAround } from "./expand.js";
 import { graphFor } from "./graph.js";
-import { ensureImage } from "./images.js";
+import { ensureImage, fetchImages } from "./images.js";
 import { catalogPath, isQueryTimeout, pathAllowFrom, PathRequestError } from "./path.js";
 import { playbackFor } from "./playback.js";
 import { entityDetail, exploreRows, search, summarizeEntities } from "./queries.js";
@@ -101,6 +101,13 @@ app.post("/api/entities/:type/:id/image", async (c) => {
   return c.json(await ensureImage(type, id));
 });
 
+app.post("/api/images", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const nodes = parseImageNodes(body?.nodes);
+  if (!nodes) return c.json({ error: "nodes are required" }, 400);
+  return c.json(await fetchImages(nodes, false, body?.priority === true));
+});
+
 const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "127.0.0.1";
 serve({ fetch: app.fetch, port, hostname }, () => {
@@ -125,6 +132,23 @@ function parseMode(value: unknown): ExploreMode | null {
 
 function parseType(value: unknown): EntityType | null {
   return value === "artist" || value === "label" || value === "release" ? value : null;
+}
+
+function parseImageNodes(value: unknown): ImageRequestNode[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 500) return null;
+  const nodes: ImageRequestNode[] = [];
+  for (const item of value) {
+    const type = parseType(item?.type);
+    const id = Number(item?.id);
+    if (!type || !Number.isFinite(id)) return null;
+    nodes.push({
+      type,
+      id,
+      ...(item?.failed === true ? { failed: true } : {}),
+      ...(item?.anchor === true ? { anchor: true } : {}),
+    });
+  }
+  return nodes;
 }
 
 function parseSeeds(value: unknown): Seed[] | null {

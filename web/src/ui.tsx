@@ -1,12 +1,20 @@
-import { ImageGeneration, type ImageGenerationHandle } from "img-fx";
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { ImageGeneration, PRESETS, type ImageGenerationHandle } from "img-fx";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { discogsMentionUrl } from "../../shared/discogsText";
 import { profileLinks, type ProfileLink } from "../../shared/siteLinks";
 import type { AboutMention, AboutRun, AliasRef, Credit, EntityDetail, EntityType, IssuedLabel, ReleaseEdition } from "../../shared/types";
 import { EntityPlayButton } from "./EntityPlay";
 import { ReleaseTracks } from "./ReleaseTracks";
 import { SiteIcon } from "./siteIcons";
+import { IMAGE_REVEAL_MS, bitmapOf, bitmapSlow, requestBitmap, subscribeBitmaps } from "./bitmaps";
+import { isImagePending, reportBrokenImage, subscribeImagePending } from "./images";
 import { useTheme } from "./theme";
+
+// The preset's reveal is 3s. A quarter faster, and absolute so a reload doesn't keep shrinking it.
+for (const mode of Object.values(PRESETS["pixels-organic"].modes)) {
+  mode.revealConfig.duration = 2.25;
+  mode.revealConfig.pixDuration = 2;
+}
 
 export function ScrollList({ count, children }: { count: number; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -236,47 +244,134 @@ function labelItems(labels: IssuedLabel[]) {
   }));
 }
 
-export function Thumb({ url, name, type }: { url: string | null; name: string; type: EntityType }) {
-  if (url) return <LoadedImage url={url} className="thumb" />;
-  return <span className={`thumb placeholder ${type}`}>{name.slice(0, 1)}</span>;
+export function Thumb({ url, name, type, id }: { url: string | null; name: string; type: EntityType; id?: number }) {
+  return <EntityImage url={url} name={name} type={type} id={id} className="thumb" />;
 }
 
-function LoadedImage({ url, className }: { url: string; className: string }) {
+function useImagePending(type: EntityType | null, id: number | null): boolean {
+  return useSyncExternalStore(
+    subscribeImagePending,
+    () => type != null && id != null && isImagePending(type, id),
+    () => false,
+  );
+}
+
+function useBitmap(url: string | null): HTMLImageElement | "error" | null {
+  const hit = useSyncExternalStore(subscribeBitmaps, () => (url ? bitmapOf(url) : null), () => null);
+  useEffect(() => {
+    if (url) requestBitmap(url);
+  }, [url]);
+  return hit;
+}
+
+function useOnScreen(ref: RefObject<HTMLElement | null>): boolean {
+  const [onScreen, setOnScreen] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const margin = 80;
+    const rect = el.getBoundingClientRect();
+    setOnScreen(rect.bottom > -margin && rect.top < window.innerHeight + margin && rect.width > 0);
+    const observer = new IntersectionObserver(
+      ([entry]) => setOnScreen(entry.isIntersecting),
+      { rootMargin: `${margin}px` },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ref]);
+  return onScreen;
+}
+
+function EntityImage({
+  url,
+  name,
+  type,
+  id,
+  className,
+  large,
+}: {
+  url: string | null;
+  name: string;
+  type: EntityType;
+  id?: number;
+  className: string;
+  large?: boolean;
+}) {
+  const pending = useImagePending(type, id ?? null);
+  const bitmap = useBitmap(url);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const onScreen = useOnScreen(boxRef);
+  const arrival = useRef<{ url: string | null; animate: boolean }>({ url: null, animate: false });
+  const [shownFor, setShownFor] = useState<string | null>(null);
+  const current = url ?? null;
+  if (arrival.current.url !== current) {
+    // Already decoded when this url shows up: swap the picture, no reveal.
+    arrival.current = { url: current, animate: current == null || !(bitmapOf(current) instanceof HTMLImageElement) };
+  }
+  const decoded = bitmap instanceof HTMLImageElement;
+  const slow = url != null && bitmapSlow(url);
+  useEffect(() => {
+    if (url && bitmap === "error" && id != null) reportBrokenImage(type, id, url);
+  }, [bitmap, id, type, url]);
+  useEffect(() => {
+    if (!url || !decoded || !arrival.current.animate || shownFor === url) return;
+    const timer = window.setTimeout(() => setShownFor(url), IMAGE_REVEAL_MS + 400);
+    return () => window.clearTimeout(timer);
+  }, [decoded, shownFor, url]);
+
+  const letter = <span className={`placeholder${large ? " large" : ""} ${type}`}>{name.slice(0, 1)}</span>;
+  let body: ReactNode;
+  if (bitmap === "error" || (!url && !pending) || (slow && !decoded)) {
+    body = letter;
+  } else if (url && decoded && (!arrival.current.animate || slow || !onScreen || shownFor === url)) {
+    body = <img src={url} alt="" />;
+  } else if (onScreen && (pending || Boolean(url))) {
+    body = (
+      <GeneratingImage
+        key={url ?? "pending"}
+        url={url}
+        ready={decoded}
+        onShown={() => url && setShownFor(url)}
+      />
+    );
+  } else {
+    body = letter;
+  }
+  return (
+    <div ref={boxRef} className={className}>
+      {body}
+    </div>
+  );
+}
+
+function GeneratingImage({
+  url,
+  ready,
+  onShown,
+}: {
+  url: string | null;
+  ready: boolean;
+  onShown: () => void;
+}) {
   const { theme, palette } = useTheme();
   const ref = useRef<ImageGenerationHandle>(null);
-  const [failed, setFailed] = useState(false);
-  const [settled, setSettled] = useState(false);
-
+  const onShownRef = useRef(onShown);
+  onShownRef.current = onShown;
   useEffect(() => {
-    setFailed(false);
-    setSettled(false);
-    let cancelled = false;
-    const img = new Image();
-    img.onload = () => {
-      if (!cancelled) ref.current?.triggerReveal({ hold: "manual" });
-    };
-    img.onerror = () => {
-      if (!cancelled) setFailed(true);
-    };
-    img.src = url;
-    return () => {
-      cancelled = true;
-    };
-  }, [url]);
-
-  if (failed) return <img className={className} src={url} alt="" />;
+    if (!url || !ready) return;
+    ref.current?.triggerReveal({ hold: "manual" });
+  }, [ready, url]);
   return (
     <ImageGeneration
       ref={ref}
-      className={className}
+      className="entity-reveal"
       preset="pixels-organic"
       theme={theme}
       cardBg={palette.bg}
-      images={url}
+      images={url ? url : []}
       borderRadius={0}
-      paused={settled}
       onCycle={(event) => {
-        if (event.phase === "visible") setSettled(true);
+        if (event.phase === "visible") onShownRef.current();
       }}
     >
       <span className="image-load-box" />
@@ -357,13 +452,9 @@ export function Detail({
   return (
     <article className="detail">
       <div className="detail-head">
-        {image ? (
-          <LoadedImage url={image} className="detail-image" />
-        ) : (
-          <span className={`thumb placeholder large ${record.type}`}>{record.name.slice(0, 1)}</span>
-        )}
+        <EntityImage url={image} name={record.name} type={record.type} id={record.id} className={`detail-image ${record.type}`} large />
         <div className="detail-copy">
-          <p className="eyebrow">{record.type}</p>
+          <p className={`eyebrow ${record.type}`}>{record.type}</p>
           <h2>{record.name}</h2>
           {actions && actions.length > 0 && (
             <p className="detail-actions">
@@ -558,9 +649,9 @@ export function MissingDetail({ mention }: { mention: AboutMention }) {
   return (
     <article className="detail">
       <div className="detail-head">
-        <span className={`thumb placeholder large ${placeholder}`}>{mention.name.slice(0, 1)}</span>
+        <span className={`detail-image placeholder large ${placeholder}`}>{mention.name.slice(0, 1)}</span>
         <div className="detail-copy">
-          <p className="eyebrow">{mention.entity === "master" ? "master release" : mention.entity}</p>
+          <p className={`eyebrow ${placeholder}`}>{mention.entity === "master" ? "master release" : mention.entity}</p>
           <h2>{mention.name}</h2>
         </div>
         <div className="detail-tools">
