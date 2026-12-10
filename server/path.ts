@@ -1,5 +1,5 @@
 import { asNumber, asString, asStrings, withSession } from "../shared/db.js";
-import { PATH_MAX_HOPS, PATH_RANDOM_MIN } from "../shared/constants.js";
+import { PATH_MAX_HOPS } from "../shared/constants.js";
 import type {
   EntityType,
   GraphLink,
@@ -102,10 +102,8 @@ type WalkNode = {
 type CatalogWalk = Walk<WalkNode>;
 type WalkLink = CatalogWalk["links"][number];
 
-const RANDOM_ATTEMPTS = 4;
-
 /**
- * Shortest catalog walk between the stops, or a longer walk in a corridor around it.
+ * Shortest catalog walk between the stops, or a longer one when kind is random.
  * Row `score` is the 1-based position along the walk.
  */
 export async function catalogPath(
@@ -137,39 +135,125 @@ export async function catalogPath(
   if (!shortestJoined) return empty;
   if (kind !== "random") return toPayload(shortestJoined, shortestJoined.links.length, stops, seed);
 
-  const attempts = avoid ? RANDOM_ATTEMPTS : 1;
-  let different: { walk: CatalogWalk; fellBack: boolean; appliedSeed: number } | null = null;
-  let repeated: { walk: CatalogWalk; fellBack: boolean; appliedSeed: number } | null = null;
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const trySeed = (seed + attempt * 0x9e3779b1) >>> 0;
-    const chosen: CatalogWalk[] = [];
-    let fellBack = false;
-    for (let i = 0; i < shortestSegments.length; i += 1) {
-      const randomized = await randomizePair(shortestSegments[i]!, trySeed + i * 997, allow);
-      chosen.push(randomized.walk);
-      if (randomized.fallback) fellBack = true;
-    }
-    const chosenJoined = joinWalks(chosen);
-    if (!chosenJoined) continue;
-    const signature = chosenJoined.nodes.map((node) => keyOf(node)).join(">");
-    const attemptWalk = { walk: chosenJoined, fellBack, appliedSeed: trySeed };
-    if (avoid != null && signature === avoid) {
-      repeated = attemptWalk;
-      continue;
-    }
-    different = attemptWalk;
-    if (!fellBack) break;
+  const chosen: CatalogWalk[] = [];
+  let fellBack = false;
+  let unchanged = false;
+  let appliedSeed = seed;
+  for (let i = 0; i < shortestSegments.length; i += 1) {
+    const alternate = await alternatePair(
+      shortestSegments[i]!,
+      seed + i * 997,
+      allow,
+      shortestSegments.length === 1 ? avoid : undefined,
+    );
+    chosen.push(alternate.walk);
+    if (alternate.fallback) fellBack = true;
+    if (alternate.unchanged) unchanged = true;
+    appliedSeed = alternate.appliedSeed;
   }
-  const chosenWalk = different ?? repeated;
-  if (!chosenWalk) return toPayload(shortestJoined, shortestJoined.links.length, stops, seed, "shortest");
+  const chosenJoined = joinWalks(chosen);
+  if (!chosenJoined || fellBack) return toPayload(shortestJoined, shortestJoined.links.length, stops, seed, "shortest");
+  const signature = chosenJoined.nodes.map((node) => keyOf(node)).join(">");
   return toPayload(
-    chosenWalk.walk,
+    chosenJoined,
     shortestJoined.links.length,
     stops,
-    chosenWalk.appliedSeed,
-    chosenWalk.fellBack ? "shortest" : undefined,
-    different == null,
+    appliedSeed,
+    undefined,
+    unchanged || (avoid != null && signature === avoid),
   );
+}
+
+/**
+ * A walk other than the shortest one. Searches block one stop on every short
+ * walk found so far. Longer walks are kept, and so is every other walk of the
+ * same length, so there is more than one route to land on. The same seed
+ * always picks the same result. `avoid` skips the walk already on screen.
+ */
+async function alternatePair(
+  shortest: CatalogWalk,
+  seed: number,
+  allow: PathAllow,
+  avoid?: string,
+): Promise<{ walk: CatalogWalk; fallback: boolean; unchanged?: boolean; appliedSeed: number }> {
+  const start = shortest.nodes[0];
+  const end = shortest.nodes[shortest.nodes.length - 1];
+  if (!start || !end || shortest.nodes.length < 3) return { walk: shortest, fallback: true, appliedSeed: seed };
+  const routes = await detours(start, end, shortest, allow);
+  const pool = [...routes.longer, ...routes.other];
+  if (pool.length === 0) return { walk: shortest, fallback: true, appliedSeed: seed };
+  const origin = mod(seed, pool.length);
+  let repeated: { walk: CatalogWalk; appliedSeed: number } | null = null;
+  for (let step = 0; step < pool.length; step += 1) {
+    const index = (origin + step) % pool.length;
+    const walk = pool[index];
+    if (!walk) continue;
+    if (avoid && signatureOf(walk) === avoid) {
+      repeated = { walk, appliedSeed: index };
+      continue;
+    }
+    return { walk, fallback: false, appliedSeed: index };
+  }
+  if (repeated) return { walk: repeated.walk, fallback: false, unchanged: true, appliedSeed: repeated.appliedSeed };
+  return { walk: shortest, fallback: true, appliedSeed: seed };
+}
+
+/** Longer walks, plus any other shortest-length walks found while looking. */
+async function detours(
+  start: WalkNode,
+  end: WalkNode,
+  shortest: CatalogWalk,
+  allow: PathAllow,
+): Promise<{ longer: CatalogWalk[]; other: CatalogWalk[] }> {
+  const longer: CatalogWalk[] = [];
+  const other: CatalogWalk[] = [];
+  const short = [shortest];
+  const seen = new Set<string>([signatureOf(shortest)]);
+  const hops = shortest.links.length;
+
+  for (let attempt = 0; attempt < 6 && longer.length < 4; attempt += 1) {
+    const forbid = new Set<string>();
+    for (const [index, path] of short.entries()) {
+      const block = blockedStop(path, index + attempt, forbid);
+      if (block) forbid.add(block);
+    }
+    for (const [index, path] of longer.entries()) {
+      const block = blockedStop(path, index + attempt + 1, forbid);
+      if (block) forbid.add(block);
+    }
+    if (forbid.size === 0) break;
+    const walk = await bidirectionalShortest([start], [end], allow, forbid);
+    if (!walk || walk.nodes.length < 2) continue;
+    const signature = signatureOf(walk);
+    if (seen.has(signature)) continue;
+    seen.add(signature);
+    if (walk.links.length <= hops) other.push(walk);
+    else longer.push(walk);
+    if (walk.links.length <= hops) short.push(walk);
+  }
+  if (longer.length === 0 && short.length > 1) {
+    const forbid = new Set<string>();
+    for (const path of short) for (const node of path.nodes.slice(1, -1)) forbid.add(keyOf(node));
+    const walk = await bidirectionalShortest([start], [end], allow, forbid);
+    if (walk && walk.nodes.length >= 2 && walk.links.length > hops && !seen.has(signatureOf(walk))) longer.push(walk);
+  }
+  return { longer, other };
+}
+
+function blockedStop(path: CatalogWalk, salt: number, forbid: ReadonlySet<string>): string | null {
+  const choices = path.nodes.slice(1, -1).map((node) => keyOf(node)).filter((key) => !forbid.has(key));
+  if (choices.length === 0) return null;
+  return choices[mod(salt, choices.length)] ?? null;
+}
+
+function signatureOf(walk: CatalogWalk): string {
+  return walk.nodes.map((node) => keyOf(node)).join(">");
+}
+
+function mod(value: number, size: number): number {
+  if (size <= 0) return 0;
+  const index = Math.trunc(value) % size;
+  return index < 0 ? index + size : index;
 }
 
 function emptyPath(appliedSeed: number): PathPayload {
@@ -235,7 +319,12 @@ export function traceMeet(
   return [...left, ...right];
 }
 
-async function bidirectionalShortest(starts: WalkNode[], ends: WalkNode[], allow: PathAllow): Promise<CatalogWalk | null> {
+async function bidirectionalShortest(
+  starts: WalkNode[],
+  ends: WalkNode[],
+  allow: PathAllow,
+  forbid?: ReadonlySet<string>,
+): Promise<CatalogWalk | null> {
   const start = searchSide(starts);
   const goal = searchSide(ends);
   const stopKeys = new Set([...starts, ...ends].map(keyOf));
@@ -245,7 +334,7 @@ async function bidirectionalShortest(starts: WalkNode[], ends: WalkNode[], allow
     const side = fromStart ? start : goal;
     const other = fromStart ? goal : start;
     const layer = side.frontier.splice(0, side.frontier.length);
-    const found = await expandLayer(layer, side, other, fromStart, allow, stopKeys);
+    const found = await expandLayer(layer, side, other, fromStart, allow, stopKeys, forbid);
     if (found) return found;
   }
   return null;
@@ -258,14 +347,17 @@ async function expandLayer(
   fromStart: boolean,
   allow: PathAllow,
   stopKeys: Set<string>,
+  forbid?: ReadonlySet<string>,
 ): Promise<CatalogWalk | null> {
   const incoming = new Map<string, SearchEdge>();
   for (let offset = 0; offset < layer.length; offset += 400) {
     const rows = await searchNeighbors(layer.slice(offset, offset + 400));
     for (const row of rows) {
       if (!side.depth.has(row.from)) continue;
+      if (forbid?.has(row.from)) continue;
       if (!neighborAllowed(row.kind, row.to, stopKeys, allow)) continue;
       const toKey = keyOf(row.to);
+      if (forbid?.has(toKey)) continue;
       if (side.depth.has(toKey)) continue;
       const current = incoming.get(toKey);
       if (!current || kindRank(row.kind) > kindRank(current.kind)) incoming.set(toKey, row);
@@ -413,324 +505,10 @@ async function searchNeighbors(keys: string[]): Promise<SearchEdge[]> {
   });
 }
 
-const CORRIDOR_POOL = 40;
-const CORRIDOR_KEEP = 12;
-const OUTER_RELEASES = 16;
-const OUTER_ARTISTS = 8;
-const OUTER_KEEP = 8;
-const DETOUR_BRANCH = 6;
-const WALK_STEP_BUDGET = 2500;
-
-type Adj = { key: string; kind: GraphLinkKind; startId: number | null };
-type Corridor = { nodes: Map<string, WalkNode>; adj: Map<string, Adj[]> };
-type SeenEdge = { fromKey: string; to: WalkNode; kind: GraphLinkKind; startId: number | null };
-
-// A longer simple path inside a corridor around the shortest path: the spine,
-// a sample of its neighbors, and one hop further out. Distances are hops to
-// the end inside that corridor. The walk prefers steps that get closer, takes
-// a sideways or outward step often enough to leave the geodesic, and boosts
-// releases so the playlist has tracks.
-async function randomizePair(shortest: CatalogWalk, seed: number, allow: PathAllow): Promise<{ walk: CatalogWalk; fallback: boolean }> {
-  const n = shortest.links.length;
-  const start = shortest.nodes[0];
-  const end = shortest.nodes[shortest.nodes.length - 1];
-  if (!start || !end || n < 1) return { walk: shortest, fallback: true };
-  const hMax = Math.max(PATH_RANDOM_MIN, 2 * n);
-  const random = mulberry32(seed >>> 0);
-  const corridor = await loadCorridor(shortest, random, allow);
-  const keys = biasedWalk(corridor, keyOf(start), keyOf(end), n, hMax, random);
-  if (!keys) return { walk: shortest, fallback: true };
-  const nodes: WalkNode[] = [];
-  for (const key of keys) {
-    const node = corridor.nodes.get(key);
-    if (!node) return { walk: shortest, fallback: true };
-    nodes.push(node);
-  }
-  const links: WalkLink[] = [];
-  for (let i = 0; i < keys.length - 1; i += 1) {
-    const edge = corridor.adj.get(keys[i]!)?.find((item) => item.key === keys[i + 1]);
-    if (!edge) return { walk: shortest, fallback: true };
-    links.push({ source: nodes[i]!, target: nodes[i + 1]!, kind: edge.kind, startId: edge.startId });
-  }
-  return { walk: { nodes, links }, fallback: false };
-}
-
-async function loadCorridor(shortest: CatalogWalk, random: () => number, allow: PathAllow): Promise<Corridor> {
-  const corridor: Corridor = { nodes: new Map(), adj: new Map() };
-  for (const node of shortest.nodes) corridor.nodes.set(keyOf(node), node);
-  for (const link of shortest.links) connect(corridor, link.source, link.target, link.kind, link.startId);
-
-  const spineKeys = new Set(shortest.nodes.map(keyOf));
-  const stopKeys = new Set([keyOf(shortest.nodes[0]!), keyOf(shortest.nodes[shortest.nodes.length - 1]!)]);
-  const aroundSpine = keptEdges(await neighborPool(shortest.nodes, allow, stopKeys), shortest.nodes, spineKeys, CORRIDOR_KEEP, random);
-  for (const edge of aroundSpine) {
-    const from = corridor.nodes.get(edge.fromKey);
-    if (from) connect(corridor, from, edge.to, edge.kind, edge.startId);
-  }
-
-  const hosts = outerHosts(aroundSpine, spineKeys, random);
-  const present = new Set(corridor.nodes.keys());
-  const outer = keptEdges(await neighborPool(hosts, allow, stopKeys), hosts, present, OUTER_KEEP, random);
-  for (const edge of outer) {
-    const from = corridor.nodes.get(edge.fromKey);
-    if (from) connect(corridor, from, edge.to, edge.kind, edge.startId);
-  }
-  return corridor;
-}
-
-async function neighborPool(hosts: WalkNode[], allow: PathAllow, stopKeys: Set<string>): Promise<SeenEdge[]> {
-  const ids = new Map<EntityType, number[]>();
-  for (const host of hosts) {
-    const list = ids.get(host.type) ?? [];
-    list.push(host.id);
-    ids.set(host.type, list);
-  }
-  if (ids.size === 0) return [];
-  return withSession(async (session) => {
-    const edges: SeenEdge[] = [];
-    for (const [type, list] of ids) {
-      const result = await session.run(
-        `UNWIND $ids AS srcId
-         MATCH (n:${neoLabel(type)} {discogsId: srcId})
-         CALL {
-           WITH n
-           MATCH (n)-[rel:${RELS}]-(m)
-           WHERE m <> n
-             AND (m:Artist OR m:Label OR m:Release)
-             AND ${catalog("m")}
-           RETURN m, type(rel) AS kind, startNode(rel).discogsId AS startId
-           LIMIT ${CORRIDOR_POOL}
-         }
-         RETURN srcId,
-                labels(m) AS labels,
-                m.discogsId AS id,
-                coalesce(m.name, m.title) AS name,
-                m.thumbUrl AS thumbUrl,
-                m.year AS year,
-                m.country AS country,
-                m.genres AS genres,
-                m.styles AS styles,
-                coalesce(m.compilation, false) AS compilation,
-                kind,
-                startId`,
-        { ids: list },
-        { timeout: 15_000 },
-      );
-      for (const record of result.records) {
-        const srcId = asNumber(record.get("srcId"));
-        const kind = asLinkKind(record.get("kind"));
-        const to = nodeFromProps({
-          labels: record.get("labels"),
-          id: record.get("id"),
-          name: record.get("name"),
-          thumbUrl: record.get("thumbUrl"),
-          year: record.get("year"),
-          country: record.get("country"),
-          genres: record.get("genres"),
-          styles: record.get("styles"),
-          compilation: record.get("compilation"),
-        });
-        // A longer walk keeps alias hops already on the shortest path and does not add more.
-        if (srcId == null || !kind || !to || kind === "ALIAS_OF") continue;
-        if (!neighborAllowed(kind, to, stopKeys, allow)) continue;
-        edges.push({ fromKey: `${type}:${srcId}`, to, kind, startId: asNumber(record.get("startId")) });
-      }
-    }
-    return edges;
-  });
-}
-
-function keptEdges(
-  pool: SeenEdge[],
-  hosts: WalkNode[],
-  existing: Set<string>,
-  keep: number,
-  random: () => number,
-): SeenEdge[] {
-  const grouped = new Map<string, SeenEdge[]>();
-  for (const edge of pool) {
-    const list = grouped.get(edge.fromKey) ?? [];
-    const prior = list.find((item) => keyOf(item.to) === keyOf(edge.to));
-    if (!prior) list.push(edge);
-    else if (kindRank(edge.kind) > kindRank(prior.kind)) {
-      prior.kind = edge.kind;
-      prior.startId = edge.startId;
-    }
-    grouped.set(edge.fromKey, list);
-  }
-  const picked = new Set(existing);
-  for (const host of hosts) {
-    const fresh = (grouped.get(keyOf(host)) ?? []).filter((edge) => !picked.has(keyOf(edge.to)));
-    for (const edge of sample(fresh, keep, random)) picked.add(keyOf(edge.to));
-  }
-  const chosen: SeenEdge[] = [];
-  const seen = new Set<string>();
-  for (const [fromKey, edges] of grouped) {
-    for (const edge of edges) {
-      const to = keyOf(edge.to);
-      if (!picked.has(to)) continue;
-      const mark = `${fromKey}>${to}`;
-      if (seen.has(mark)) continue;
-      seen.add(mark);
-      chosen.push(edge);
-    }
-  }
-  return chosen;
-}
-
-function outerHosts(edges: SeenEdge[], spine: Set<string>, random: () => number): WalkNode[] {
-  const seen = new Set<string>();
-  const preferred: WalkNode[] = [];
-  const artists: WalkNode[] = [];
-  for (const edge of edges) {
-    const key = keyOf(edge.to);
-    if (spine.has(key) || seen.has(key)) continue;
-    seen.add(key);
-    if (edge.to.type === "artist") artists.push(edge.to);
-    else preferred.push(edge.to);
-  }
-  return [...sample(preferred, OUTER_RELEASES, random), ...sample(artists, OUTER_ARTISTS, random)];
-}
-
-function connect(corridor: Corridor, from: WalkNode, to: WalkNode, kind: GraphLinkKind, startId: number | null) {
-  if (keyOf(from) === keyOf(to)) return;
-  if (!corridor.nodes.has(keyOf(from))) corridor.nodes.set(keyOf(from), from);
-  if (!corridor.nodes.has(keyOf(to))) corridor.nodes.set(keyOf(to), to);
-  link(corridor.adj, keyOf(from), keyOf(to), kind, startId);
-  link(corridor.adj, keyOf(to), keyOf(from), kind, startId);
-}
-
-function link(adj: Map<string, Adj[]>, from: string, to: string, kind: GraphLinkKind, startId: number | null) {
-  const list = adj.get(from) ?? [];
-  const existing = list.find((edge) => edge.key === to);
-  if (!existing) {
-    list.push({ key: to, kind, startId });
-    adj.set(from, list);
-    return;
-  }
-  if (kindRank(kind) > kindRank(existing.kind)) {
-    existing.kind = kind;
-    existing.startId = startId;
-  }
-}
-
 function kindRank(kind: GraphLinkKind): number {
   if (kind === "PRIMARY_ON") return 3;
   if (kind === "APPEARS_ON" || kind === "REMIXED") return 2;
   return 1;
-}
-
-function biasedWalk(
-  corridor: Corridor,
-  start: string,
-  end: string,
-  n: number,
-  hMax: number,
-  random: () => number,
-): string[] | null {
-  const dist = distancesFrom(end, corridor.adj);
-  if (!dist.has(start)) return null;
-  const path = [start];
-  const visited = new Set<string>([start]);
-  let steps = 0;
-  let loose = 0;
-
-  const search = (): boolean => {
-    steps += 1;
-    if (steps > WALK_STEP_BUDGET) return false;
-    const here = path[path.length - 1]!;
-    const hops = path.length - 1;
-    if (here === end) return hops > n && hops <= hMax;
-    const hereDist = dist.get(here)!;
-    const detours: Array<{ key: string; weight: number }> = [];
-    const closing: Array<{ key: string; weight: number }> = [];
-    for (const edge of corridor.adj.get(here) ?? []) {
-      if (visited.has(edge.key)) continue;
-      const nextDist = dist.get(edge.key);
-      if (nextDist == null || hops + 1 + nextDist > hMax) continue;
-      const node = corridor.nodes.get(edge.key);
-      if (!node) continue;
-      const weight = stepWeight(hereDist, nextDist, node.type);
-      if (weight <= 0) continue;
-      (nextDist < hereDist ? closing : detours).push({ key: edge.key, weight });
-    }
-    const opened = weightedOrder(detours, random).slice(0, DETOUR_BRANCH);
-    const nearer = weightedOrder(closing, random);
-    const order = loose === 0 && random() < 0.5 ? [...opened, ...nearer] : [...nearer, ...opened];
-    for (const key of order) {
-      const openedStep = dist.get(key)! >= hereDist;
-      visited.add(key);
-      path.push(key);
-      if (openedStep) loose += 1;
-      if (search()) return true;
-      if (openedStep) loose -= 1;
-      path.pop();
-      visited.delete(key);
-      if (steps > WALK_STEP_BUDGET) return false;
-    }
-    return false;
-  };
-
-  return search() ? [...path] : null;
-}
-
-function distancesFrom(end: string, adj: Map<string, Adj[]>): Map<string, number> {
-  const dist = new Map<string, number>([[end, 0]]);
-  const queue = [end];
-  for (let index = 0; index < queue.length; index += 1) {
-    const key = queue[index]!;
-    const next = dist.get(key)! + 1;
-    for (const edge of adj.get(key) ?? []) {
-      if (dist.has(edge.key)) continue;
-      dist.set(edge.key, next);
-      queue.push(edge.key);
-    }
-  }
-  return dist;
-}
-
-function stepWeight(hereDist: number, nextDist: number, type: EntityType): number {
-  const delta = hereDist - nextDist;
-  let weight = delta > 0 ? 5 : delta === 0 ? 2 : delta === -1 ? 1 : 0;
-  if (type === "release") weight *= 2;
-  return weight;
-}
-
-function weightedOrder(options: Array<{ key: string; weight: number }>, random: () => number): string[] {
-  return options
-    .map((option) => ({ key: option.key, score: random() ** (1 / option.weight) }))
-    .sort((a, b) => b.score - a.score)
-    .map((option) => option.key);
-}
-
-function sample<T>(items: T[], count: number, random: () => number): T[] {
-  if (count >= items.length) return [...items];
-  const copy = [...items];
-  for (let index = 0; index < count; index += 1) {
-    const swap = index + Math.floor(random() * (copy.length - index));
-    [copy[index], copy[swap]] = [copy[swap]!, copy[index]!];
-  }
-  return copy.slice(0, count);
-}
-
-function nodeFromProps(value: unknown): WalkNode | null {
-  if (!value || typeof value !== "object") return null;
-  const row = value as Record<string, unknown>;
-  const type = typeFromLabels(row.labels);
-  const id = asNumber(row.id);
-  const name = asString(row.name);
-  if (!type || id == null || !name) return null;
-  return {
-    type,
-    id,
-    name,
-    compilation: row.compilation === true,
-    thumbUrl: asString(row.thumbUrl),
-    year: asNumber(row.year),
-    country: asString(row.country),
-    genres: asStrings(row.genres),
-    styles: asStrings(row.styles),
-  };
 }
 
 function typeFromLabels(value: unknown): EntityType | null {
@@ -738,22 +516,6 @@ function typeFromLabels(value: unknown): EntityType | null {
   if (labels.includes("Artist")) return "artist";
   if (labels.includes("Label")) return "label";
   if (labels.includes("Release")) return "release";
-  return null;
-}
-
-function asLinkKind(value: unknown): GraphLinkKind | null {
-  const kind = String(value);
-  if (
-    kind === "ISSUED" ||
-    kind === "PRIMARY_ON" ||
-    kind === "APPEARS_ON" ||
-    kind === "REMIXED" ||
-    kind === "ALIAS_OF" ||
-    kind === "SUBLABEL_OF" ||
-    kind === "MEMBER_OF"
-  ) {
-    return kind;
-  }
   return null;
 }
 
@@ -843,14 +605,4 @@ function hopReason(previous: WalkNode, current: WalkNode, kind: GraphLinkKind, s
 
 function keyOf(node: { type: EntityType; id: number }): string {
   return `${node.type}:${node.id}`;
-}
-
-function mulberry32(seed: number): () => number {
-  let t = seed >>> 0;
-  return () => {
-    t += 0x6d2b79f5;
-    let r = Math.imul(t ^ (t >>> 15), 1 | t);
-    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
-    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
-  };
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { firstTitledTrackIndex, playbackProblemMessage, type PlaybackProblem } from "../../shared/playback";
+import { artistPlayTracks, firstTitledTrackIndex, playbackProblemMessage, type PlaybackProblem } from "../../shared/playback";
 import type { EntityDetail, EntityType, PlaybackPayload, PlaybackRelease } from "../../shared/types";
 import { api } from "./api";
 import { PlayToggle } from "./PlayToggle";
@@ -23,6 +23,19 @@ function loadPlayback(type: EntityType, id: number): Promise<PlaybackPayload> {
 
 function rememberPlayback(type: EntityType, id: number, payload: PlaybackPayload) {
   cache.set(`${type}:${id}`, Promise.resolve(payload));
+}
+
+/** An appearance or remix queues that artist's tracks. A release they lead plays through. */
+function queueFor(
+  type: EntityType,
+  artistId: number,
+  payload: Extract<PlaybackPayload, { release: PlaybackRelease }>,
+): { release: PlaybackRelease; start: number } {
+  if (type === "artist" && payload.lead === false) {
+    const tracks = artistPlayTracks(payload.release, artistId);
+    return { release: { ...payload.release, tracklist: tracks }, start: tracks.length > 0 ? 0 : -1 };
+  }
+  return { release: payload.release, start: firstTitledTrackIndex(payload.release.tracklist) };
 }
 
 function releaseFromDetail(record: EntityDetail): PlaybackRelease {
@@ -81,13 +94,14 @@ export function EntityPlayButton({
   }, [type, id, local]);
 
   const payload = local ?? remote;
-  const release = payload && "release" in payload ? payload.release : null;
   const albumId = type === "release" && record?.type === "release" ? record.id : null;
+  const queued = useMemo(() => (payload && "release" in payload ? queueFor(type, id, payload) : null), [payload, type, id]);
+  const release = queued?.release ?? null;
   const items = useMemo(
     () => (release ? playablesFromRelease(release, albumId ?? release.id) : []),
     [release, albumId],
   );
-  const start = release ? firstTitledTrackIndex(release.tracklist) : -1;
+  const start = queued ? queued.start : -1;
   const source = type === "release" ? releaseSource(id) : release ? releaseSource(release.id) : null;
   const anchor = `${type}:${type === "release" ? (albumId ?? id) : id}`;
   const { setQueue } = player;
@@ -135,13 +149,14 @@ export function EntityPlayButton({
         setRemote(next);
         return;
       }
-      const queue = playablesFromRelease(next.release, albumId ?? next.release.id);
-      const index = firstTitledTrackIndex(next.release.tracklist);
-      if (index < 0) {
+      const chosen = queueFor(type, id, next);
+      if (chosen.start < 0) {
         setRemote(next);
         return;
       }
-      const queueSource = releaseSource(next.release.id);
+      const queue = playablesFromRelease(chosen.release, albumId ?? chosen.release.id);
+      const index = chosen.start;
+      const queueSource = releaseSource(chosen.release.id);
       setQueue(queueSource, queue, anchor);
       await player.playAt(queueSource, index);
     } finally {

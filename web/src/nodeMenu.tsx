@@ -16,6 +16,7 @@ export type NodeMenuState = NodeMenuTarget & {
 type MenuFlags = {
   seed: boolean;
   replace: boolean;
+  stops: boolean;
   explore: boolean;
   path: boolean;
   remove: boolean;
@@ -34,6 +35,7 @@ export function NodeContextMenu({
   seedCount = 0,
   onToggleSeed,
   onReplaceSeed,
+  onSetStop,
   onExploreNode,
   onStartPath,
   onRemoveNode,
@@ -43,6 +45,7 @@ export function NodeContextMenu({
   seedCount?: number;
   onToggleSeed?: (node: NodeMenuTarget) => void;
   onReplaceSeed?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
+  onSetStop?: (node: { entityType: EntityType; discogsId: number; name: string }, index: 0 | 1) => void;
   onExploreNode?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
   onStartPath?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
   onRemoveNode?: (node: NodeMenuTarget) => void;
@@ -116,6 +119,27 @@ export function NodeContextMenu({
               {seedCount > 1 ? "Replace seeds" : "Replace seed"}
             </button>
           )}
+          {onSetStop &&
+            ([0, 1] as const).map((index) => (
+              <button
+                key={index}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onSetStop(
+                    {
+                      entityType: menu.entityType,
+                      discogsId: menu.discogsId,
+                      name: menu.name,
+                    },
+                    index,
+                  );
+                  onClose();
+                }}
+              >
+                {index === 0 ? "Set A" : "Set B"}
+              </button>
+            ))}
           {onStartPath && (
             <button
               type="button"
@@ -161,6 +185,7 @@ function menuHeight(flags: MenuFlags): number {
     (flags.explore ? 1 : 0) +
     (flags.seed ? 1 : 0) +
     (flags.replace ? 1 : 0) +
+    (flags.stops ? 2 : 0) +
     (flags.path ? 1 : 0) +
     (flags.remove ? 1 : 0);
   return items * 32;

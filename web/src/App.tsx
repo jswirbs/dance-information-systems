@@ -166,6 +166,9 @@ export function App() {
   const [pathShow] = usePref(SHOW_PREF, DEFAULT_SHOW, parseShow, serializeShow);
   const pathShowKey = serializeShow(pathShow);
   const regenEpoch = useRef(0);
+  const rolling = useRef(false);
+  const rollBumps = useRef(0);
+  const shownPath = useRef("");
   const [pathPayload, setPathPayload] = useState<PathPayload | null>(null);
   const [pathError, setPathError] = useState<string | null>(null);
   const [pathLoading, setPathLoading] = useState(false);
@@ -418,42 +421,10 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exploreKey]);
 
-  async function regenerate() {
-    const current = navRef.current;
-    const a = current.path.a;
-    const b = current.path.b;
-    if (!a || !b || current.path.kind !== "random") return;
-    const shown = pathSignature(pathPayload);
-    const epoch = ++regenEpoch.current;
-    const seed = Date.now();
-    try {
-      const payload = await api.path(
-        [a, b].map(({ type, id }) => ({ type, id })),
-        "random",
-        seed,
-        shown || undefined,
-        pathShow,
-      );
-      if (epoch !== regenEpoch.current) return;
-      const latest = navRef.current;
-      if (latest.path.kind !== "random" || refKey(latest.path.a) !== refKey(a) || refKey(latest.path.b) !== refKey(b)) return;
-      const nextSig = pathSignature(payload);
-      // Same walk as the one on screen: a new history entry would only duplicate it.
-      if (payload.unchanged || (shown !== "" && nextSig === shown)) {
-        setPathError(null);
-        return;
-      }
-      const applied = appliedSeedOf(payload, seed);
-      pathCache.set(pathCacheKey(a, b, "random", applied, pathShowKey), payload);
-      setPathPayload(payload);
-      setPathError(null);
-      setPathLoading(false);
-      go({ ...latest, path: { ...withStopNames(latest, payload).path, kind: "random", seed: applied } });
-    } catch (reason) {
-      if (epoch !== regenEpoch.current) return;
-      setPathLoading(false);
-      setPathError(reason instanceof ApiError ? reason.code : "failed");
-    }
+  function rollRandom() {
+    rolling.current = true;
+    rollBumps.current = 0;
+    go({ ...nav, path: { ...nav.path, kind: "random", seed: Date.now() } });
   }
 
   function rememberPath(payload: PathPayload, a: SearchHit, b: SearchHit, kind: string, requested: number) {
@@ -467,6 +438,9 @@ export function App() {
     if (next !== current) navigateRef.current(next, { replace: true });
   }
 
+  const shown = pathSignature(pathPayload);
+  if (shown) shownPath.current = shown;
+
   useEffect(() => {
     regenEpoch.current += 1;
     const readyA = navRef.current.path.a;
@@ -478,6 +452,8 @@ export function App() {
     }
     const cached = pathCache.get(pathKey);
     if (cached) {
+      rolling.current = false;
+      shownPath.current = pathSignature(cached);
       setPathPayload(cached);
       setPathError(null);
       setPathLoading(false);
@@ -500,6 +476,27 @@ export function App() {
       )
       .then((payload) => {
         if (cancelled) return;
+        const signature = pathSignature(payload);
+        // A new seed that redraws the walk already on screen: try the next seed.
+        // The seed that lands in the URL is one that reproduces this route.
+        if (
+          rolling.current &&
+          shownPath.current &&
+          signature === shownPath.current &&
+          payload.fallback !== "shortest" &&
+          rollBumps.current < 3
+        ) {
+          rollBumps.current += 1;
+          const latest = navRef.current;
+          navigateRef.current(
+            { ...latest, path: { ...latest.path, kind: "random", seed: seed + 1 } },
+            { replace: true },
+          );
+          return;
+        }
+        rolling.current = false;
+        rollBumps.current = 0;
+        shownPath.current = signature;
         const applied = appliedSeedOf(payload, seed);
         pathCache.set(pathCacheKey(readyA, readyB, kind, applied, pathShowKey), payload);
         setPathPayload(payload);
@@ -658,25 +655,38 @@ export function App() {
   const detailIsSeed = visibleDetail != null && seeds.some((seed) => seed.type === visibleDetail.type && seed.id === visibleDetail.id);
 
   const detailActions: DetailAction[] | undefined =
-    mode !== "explore" || visibleDetail == null
+    visibleDetail == null
       ? undefined
-      : detailIsSeed
+      : mode === "path"
         ? [
             {
-              label: "Remove seed",
-              onClick: () => removeSeed(hitFrom(visibleDetail)),
+              label: "Set A",
+              onClick: () => fillStop(hitFrom(visibleDetail), 0),
+            },
+            {
+              label: "Set B",
+              onClick: () => fillStop(hitFrom(visibleDetail), 1),
             },
           ]
-        : [
-            {
-              label: "Add seed",
-              onClick: () => addSeed(hitFrom(visibleDetail)),
-            },
-            {
-              label: seeds.length > 1 ? "Replace seeds" : "Replace seed",
-              onClick: () => replaceSeed(hitFrom(visibleDetail)),
-            },
-          ];
+        : mode !== "explore"
+          ? undefined
+          : detailIsSeed
+            ? [
+                {
+                  label: "Remove seed",
+                  onClick: () => removeSeed(hitFrom(visibleDetail)),
+                },
+              ]
+            : [
+                {
+                  label: "Add seed",
+                  onClick: () => addSeed(hitFrom(visibleDetail)),
+                },
+                {
+                  label: seeds.length > 1 ? "Replace seeds" : "Replace seed",
+                  onClick: () => replaceSeed(hitFrom(visibleDetail)),
+                },
+              ];
 
   const pathGraph: GraphPayload | null =
     pathPayload && pathPayload.nodes.length > 0 ? { nodes: pathPayload.nodes, links: pathPayload.links } : stopsGraph(stops);
@@ -798,8 +808,11 @@ export function App() {
                 setPathError(null);
                 go({ ...nav, path: { ...nav.path, a: nextStops[0] ?? null, b: nextStops[1] ?? null } });
               }}
-              onKind={(kind) => go({ ...nav, path: { ...nav.path, kind } }, { replace: true })}
-              onRegenerate={() => void regenerate()}
+              onKind={(kind) => {
+                if (kind === "random") rollRandom();
+                else go({ ...nav, path: { ...nav.path, kind } }, { replace: true });
+              }}
+              onRegenerate={rollRandom}
               onOpen={openDetail}
             />
           )}
@@ -844,6 +857,7 @@ export function App() {
               onNodeCapChange={setNodeCap}
               onSelect={openDetail}
               onExploreNode={exploreNode}
+              onSetStop={(node, index) => fillStop(nodeHit(node), index)}
               emptyMessage={pathEmpty}
               emptyItalic={pathProblem != null || pathMissing}
               loading={pathLoading}

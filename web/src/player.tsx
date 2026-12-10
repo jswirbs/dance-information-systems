@@ -47,6 +47,8 @@ export type Playable = {
   meta: string | null;
   videoSrc: string | null;
   searchQuery: string;
+  /** Hop this row plays, so the path graph can pulse that edge. */
+  hopIndex?: number;
 };
 
 type QueueActivity = {
@@ -130,7 +132,13 @@ export function PlayerProvider({
 
   const setQueue = useCallback((source: string, items: Playable[], anchor?: string | null) => {
     queues.current.set(source, items);
-    if (anchor !== undefined) anchors.current.set(source, anchor);
+    if (anchor !== undefined) {
+      const live = sessionRef.current;
+      // Hovering another play button registers its queue immediately. That must not
+      // retarget the entity that already started the session on this source.
+      const owner = live?.source === source ? live.anchor : null;
+      anchors.current.set(source, owner ?? anchor);
+    }
     const key = items.map((item) => item.key).join("|");
     const previous = queueKeys.current.get(source);
     queueKeys.current.set(source, key);
@@ -161,6 +169,7 @@ export function PlayerProvider({
   async function loadFrom(source: string, items: Playable[], index: number): Promise<boolean> {
     const track = items[index];
     if (!track || (!track.videoSrc && !track.searchQuery)) return false;
+    const owner = anchors.current.get(source) ?? null;
     const token = ++loadToken.current;
     resolvingRef.current = { source, index };
     setActivity((current) => ({ ...current, resolving: { source, index } }));
@@ -192,7 +201,7 @@ export function PlayerProvider({
       meta: track.meta,
       canPrev: index > 0,
       canNext: index < queue.length - 1,
-      anchor: anchors.current.get(source) ?? null,
+      anchor: owner,
     });
     return true;
   }

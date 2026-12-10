@@ -237,8 +237,10 @@ export type PlaybackRelease = {
     credits: Credit[];
     videos: VideoLink[];
 };
+/** `lead` is false when an artist only appears on or remixed the release, so playback queues their tracks. */
 export type PlaybackPayload = {
     release: PlaybackRelease;
+    lead?: boolean;
 } | {
     error: "no_release";
 };

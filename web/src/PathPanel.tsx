@@ -67,6 +67,7 @@ export function PathPanel({
         meta: [track.position, track.duration].filter(Boolean).join(" · ") || null,
         videoSrc: track.videoSrc,
         searchQuery: track.searchQuery,
+        hopIndex: track.hopIndex,
       })),
     [payload],
   );

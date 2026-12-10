@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { EntityType, ExploreMode, GraphPayload, RelatedRow, SearchHit } from "../../shared/types";
 import { Ellipsis } from "./ellipsis";
+import { EntityPlayButton } from "./EntityPlay";
 import { NodeContextMenu, placeNodeMenu, type NodeMenuState } from "./nodeMenu";
+import { usePlayer } from "./player";
 import { usePref } from "./prefs";
 import { LimitNote } from "./LimitNote";
 import { DEFAULT_SHOW, SHOW_PREF, keepRow, mergeGraph, parseShow, serializeShow, showGraph, showLimited, withoutNodes } from "./showGraph";
@@ -53,6 +55,8 @@ export function ExplorePanel({
   extra?: GraphPayload;
 }) {
   const [menu, setMenu] = useState<NodeMenuState | null>(null);
+  const [playId, setPlayId] = useState<string | null>(null);
+  const playingId = usePlayer().session?.anchor ?? null;
   const listRef = useRef<HTMLUListElement>(null);
   const scrolledFor = useRef<string | null>(null);
   const [show] = usePref(SHOW_PREF, DEFAULT_SHOW, parseShow, serializeShow);
@@ -95,6 +99,7 @@ export function ExplorePanel({
         {
           seed: onToggleSeed != null,
           replace: onReplaceSeed != null && !seed,
+          stops: false,
           explore: false,
           path: onStartPath != null,
           remove: onRemoveNode != null && !seed,
@@ -186,12 +191,25 @@ export function ExplorePanel({
               >
                 {listed.map((row) => {
                   const id = `${row.type}:${row.id}`;
-                  const className = [row.type, selectedId === id ? "on" : "", hoverId === id ? "hover" : ""].filter(Boolean).join(" ");
+                  const showPlay = playId === id || playingId === id;
+                  const className = [row.type, selectedId === id ? "on" : "", hoverId === id ? "hover" : "", showPlay ? "has-play" : ""]
+                    .filter(Boolean)
+                    .join(" ");
                   return (
                     <li
                       key={id}
                       className={className}
                       data-graph-id={id}
+                      onPointerEnter={() => setPlayId(id)}
+                      onPointerLeave={(event) => {
+                        if (staysInRow(event.currentTarget, event.relatedTarget)) return;
+                        setPlayId((hot) => (hot === id ? null : hot));
+                      }}
+                      onFocus={() => setPlayId(id)}
+                      onBlur={(event) => {
+                        if (staysInRow(event.currentTarget, event.relatedTarget)) return;
+                        setPlayId((hot) => (hot === id ? null : hot));
+                      }}
                       onContextMenu={(event) => {
                         event.preventDefault();
                         openRowMenu(row, event.clientX, event.clientY);
@@ -210,6 +228,7 @@ export function ExplorePanel({
                           )}
                         </span>
                       </button>
+                      {showPlay && <EntityPlayButton className="row-play" type={row.type} id={row.id} name={row.name} titled />}
                     </li>
                   );
                 })}
@@ -238,6 +257,10 @@ function RowName({ name }: { name: string }) {
       {name}
     </span>
   );
+}
+
+function staysInRow(current: EventTarget, next: EventTarget | null): boolean {
+  return next instanceof Node && current instanceof Node && current.contains(next);
 }
 
 function graphIdFrom(target: EventTarget | null): string | null {

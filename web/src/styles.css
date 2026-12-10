@@ -233,13 +233,27 @@ main {
 .related-rows > li.artist .row-copy::before { background: var(--node-artist); }
 .related-rows > li.label .row-copy::before { background: var(--node-label); }
 .related-rows > li.release .row-copy::before { background: var(--node-release); }
-.related-rows > li.hover .row-name,
-.related-rows > li.hover .row-copy > small { font-style: italic; }
+.related-rows > li { position: relative; }
+.related-rows > li:last-child > button { border-bottom: 0; }
 .related-rows > li.hover .row-name {
+  font-style: italic;
   /* Italic leans past the advance width; overflow would clip the last glyph. */
   padding-right: 0.2em;
 }
 .related-rows > li.on .row-name { font-weight: bold; }
+.related-rows .row-play {
+  position: absolute;
+  z-index: 1;
+  right: 0;
+  /* Shares the title line, to the right of the score when there is one. */
+  top: 6px;
+}
+.related-rows .row-play .play-toggle {
+  width: 22px;
+  height: 22px;
+}
+.related-rows .row-play .play-toggle svg { width: 11px; height: 11px; }
+.related-rows > li.has-play strong { padding-right: 30px; }
 .row-name {
   min-width: 0;
   overflow: hidden;
@@ -457,7 +471,7 @@ main {
 }
 .rows .playlist-row .play-toggle svg { width: 13px; height: 13px; }
 .playlist-copy { flex: 1; min-width: 0; }
-.playlist-row strong { display: block; }
+.playlist-row strong { display: block; font-weight: normal; }
 .playlist-row .playlist-artist,
 .playlist-row .playlist-release {
   /* The name has to share the line with the title or the duration that follows it. */

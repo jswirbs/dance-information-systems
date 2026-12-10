@@ -10,6 +10,7 @@ import { orbGravity } from "./cursor";
 import { DEFAULT_NODE_CAP, MAX_NODE_CAP, MIN_NODE_CAP } from "../../shared/constants";
 import type { EntityType, ExploreMode, GraphLink, GraphNode, GraphPayload } from "../../shared/types";
 import { DEFAULT_SHOW, SHOW_FIELDS, SHOW_PREF, mergeGraph, parseShow, serializeShow, showGraph, withoutNodes, type GraphShow, type ShownLink } from "./showGraph";
+import { openSeedChain, pointPastNeighbor, proximityCenterStrength } from "./proximity";
 import { ringRadii, ringRadius, scatterRings, seatRingNode, setOnRing } from "./rings";
 import { usePref } from "./prefs";
 import { EntityPlayButton } from "./EntityPlay";
@@ -128,6 +129,7 @@ export function GraphView({
   onSelect,
   onToggleSeed,
   onReplaceSeed,
+  onSetStop,
   seedCount = 0,
   onExploreNode,
   onStartPath,
@@ -152,6 +154,7 @@ export function GraphView({
   onSelect: (type: DrawNode["entityType"], id: number) => void;
   onToggleSeed?: (node: { entityType: EntityType; discogsId: number; name: string; seed: boolean }) => void;
   onReplaceSeed?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
+  onSetStop?: (node: { entityType: EntityType; discogsId: number; name: string }, index: 0 | 1) => void;
   seedCount?: number;
   onExploreNode?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
   onStartPath?: (node: { entityType: EntityType; discogsId: number; name: string }) => void;
@@ -197,9 +200,10 @@ export function GraphView({
   const [auraMoving, setAuraMoving] = useState(false);
   const auraMovingRef = useRef(false);
   const session = usePlayer().session;
-  const nowPlaying = useRef<{ nodes: Set<string>; link: { release: string; artists: Set<string> } | null }>({
+  const nowPlaying = useRef<{ nodes: Set<string>; link: { hopIndex: number } | null; links: SimLink[] }>({
     nodes: new Set(),
     link: null,
+    links: [],
   });
   const aura = useRef<Aura>({
     presence: 0,
@@ -292,9 +296,10 @@ export function GraphView({
   const activeLayout: GraphLayout = layout === "path" ? "path" : exploreLayout;
   const layoutRef = useRef(activeLayout);
   layoutRef.current = activeLayout;
-  // The path playlist travels along an edge. Play on an entity, including a node in the path, uses the node glow.
+  // The path playlist pulses the hop for the current row. Play on an entity uses the node glow.
   const pathPlaylist = activeLayout === "path" && session?.source === PATH_SOURCE;
-  const linkActive = pathPlaylist && session?.releaseId != null;
+  const pathHop = pathPlaylist && session ? session.queue[session.index]?.hopIndex : undefined;
+  const linkActive = pathHop != null;
   const nodeActive = session != null && !pathPlaylist;
   const auraRunning = session != null && !session.paused && (nodeActive || linkActive);
   const trackKey = session ? session.trackKey : "";
@@ -315,14 +320,8 @@ export function GraphView({
     aura.current.edge > 0.015 ||
     Math.abs(aura.current.presence - (nodeActive || linkActive ? 1 : 0)) > 0.015 ||
     Math.abs(aura.current.glow - (nodeActive ? 1 : 0)) > 0.015;
-  if (linkActive && session?.releaseId != null) {
-    nowPlaying.current.link = {
-      release: `release:${session.releaseId}`,
-      artists: new Set(session.artists.flatMap((artist) => (artist.id == null ? [] : [`artist:${artist.id}`]))),
-    };
-  } else if (activeLayout !== "path" || aura.current.edge < 0.015) {
-    nowPlaying.current.link = null;
-  }
+  if (linkActive && pathHop != null) nowPlaying.current.link = { hopIndex: pathHop };
+  else if (activeLayout !== "path" || aura.current.edge < 0.015) nowPlaying.current.link = null;
 
   const extra = layout !== "path" ? growth.extra : EMPTY_GRAPH;
   const shown = useMemo(() => mergeGraph(payload, extra), [payload, extra]);
@@ -361,6 +360,7 @@ export function GraphView({
     return store.data;
   }, [projected, activeLayout, relatedType, exploreMode]);
   listedHover.current = highlightId != null && data.nodes.some((node) => node.id === highlightId) ? highlightId : null;
+  nowPlaying.current.links = data.links;
   if (nodeActive && session) nowPlaying.current.nodes = playingNodeIds(session, data.links);
   else if (aura.current.glow < 0.015) nowPlaying.current.nodes = EMPTY_IDS;
 
@@ -452,9 +452,11 @@ export function GraphView({
       // Similarity holds its rest length. Issued records and sublabels sit on their label; a credit only draws that clump toward the artist.
       // Rest lengths are longer than the collide diameter, so this only breaks up a pile, such as many artists on one seed.
       // Center only slides the cloud's midpoint to the origin. A lighter charge keeps an outer fan from inflating into one big ring.
+      // A seed with one neighbor, and that neighbor's one neighbor, is the exception: the seed is already
+      // pinned, and centering the two free nodes lays them on opposite sides of it. The edges then overlap.
       writeStrength(linkForce, ((link: SimLink) => proximityStrength(link)) as Strength);
       writeStrength(chargeForce, -12);
-      writeStrength(centerForce, 1);
+      writeStrength(centerForce, proximityCenterStrength(data.nodes, data.links));
       putForce(graph, "radial", null);
       putForce(graph, "collide", forceCollide<DrawNode>(14));
       // A pairwise push between labels only. A stronger charge on every node would also
@@ -965,6 +967,7 @@ export function GraphView({
         {
           seed: onToggleSeed != null,
           replace: onReplaceSeed != null && !node.seed,
+          stops: onSetStop != null,
           explore: onExploreNode != null,
           path: onStartPath != null,
           remove: onRemoveNode != null && !node.seed,
@@ -1226,10 +1229,9 @@ export function GraphView({
             linkLabel={(link) => linkPhrase(link as SimLink)}
             linkColor={(link) => linkPaint(link as SimLink, linkPresence(link as SimLink, linkAlpha.current), paletteRef.current.ink)}
             linkWidth={(link) => linkWidth(link as SimLink, linkPresence(link as SimLink, linkAlpha.current))}
-            linkCanvasObjectMode={(link) => (nowPlaying.current.link && linkCarries(link as SimLink, nowPlaying.current.link) ? "after" : undefined)}
+            linkCanvasObjectMode={(link) => (playingHop(link as SimLink, nowPlaying.current) ? "after" : undefined)}
             linkCanvasObject={(link, context, scale) => {
-              const play = nowPlaying.current.link;
-              if (play && linkCarries(link as SimLink, play)) paintEdgePulse(link as SimLink, context, scale, aura.current, paletteRef.current);
+              if (playingHop(link as SimLink, nowPlaying.current)) paintEdgePulse(link as SimLink, context, scale, aura.current, paletteRef.current);
             }}
             onNodeClick={(node, event) => {
               if (suppressNodeClick.current) return;
@@ -1336,6 +1338,7 @@ export function GraphView({
         seedCount={seedCount}
         onToggleSeed={onToggleSeed}
         onReplaceSeed={onReplaceSeed}
+        onSetStop={onSetStop}
         onExploreNode={onExploreNode}
         onStartPath={onStartPath}
         onRemoveNode={onRemoveNode}
@@ -1602,6 +1605,9 @@ type ProximitySeat = { node: DrawNode; link: GraphLink };
 
 function placeProximity(nodes: DrawNode[], links: GraphLink[], related: boolean) {
   const hasPoint = (node: DrawNode) => Number.isFinite(node.x) && Number.isFinite(node.y);
+  const chain = openSeedChain(nodes, links);
+  // Captured before the clump pass, which parks the far node on the spoke in front of the neighbor.
+  const seatOuter = chain != null && !hasPoint(chain.outer);
   const seeds = nodes.filter((node) => node.seed && hasPoint(node));
   const seedById = new Map(seeds.map((node) => [node.id, node]));
   const groups = new Map<string, { seeds: DrawNode[]; seats: ProximitySeat[] }>();
@@ -1684,6 +1690,17 @@ function placeProximity(nodes: DrawNode[], links: GraphLink[], related: boolean)
     }
     if (next.length === rest.length) break;
     rest = next;
+  }
+  // The clump puts that far node between the seed and its neighbor, so both edges share one line.
+  // Seat it past the neighbor. A node that already has a place, including one the user dragged, stays there.
+  if (seatOuter && chain && hasPoint(chain.mid)) {
+    const bridge = links.find((link) => {
+      const ends = [link.source, link.target];
+      return ends.includes(chain.mid.id) && ends.includes(chain.outer.id);
+    });
+    const gap = bridge ? proximityDistance(bridge, related) : 80;
+    const at = pointPastNeighbor(chain.seed, chain.mid, gap);
+    setStill(chain.outer, at.x, at.y);
   }
 }
 
@@ -2377,12 +2394,9 @@ function playingNodeIds(
   return ids;
 }
 
-function linkCarries(link: SimLink, play: { release: string; artists: Set<string> }): boolean {
-  const source = endpointId(link.source);
-  const target = endpointId(link.target);
-  const other = source === play.release ? target : target === play.release ? source : null;
-  if (!other || (play.artists.size > 0 && !play.artists.has(other))) return false;
-  return link.kind === "PRIMARY_ON" || link.kind === "APPEARS_ON" || link.kind === "REMIXED";
+function playingHop(link: SimLink, play: { link: { hopIndex: number } | null; links: SimLink[] }): boolean {
+  if (!play.link) return false;
+  return play.links[play.link.hopIndex] === link;
 }
 
 type Aura = {
@@ -2460,7 +2474,12 @@ function paintEdgePulse(link: SimLink, context: CanvasRenderingContext2D, scale:
   const from = nodeColor(palette, source.entityType);
   const to = nodeColor(palette, target.entityType);
   const safe = Math.max(scale, 0.01);
-  const steps = 36;
+  // Dividing by zoom keeps a constant screen size, which is right at the fitted view.
+  // Past 1:1 the edge stretches while that size stays put, so the pulse thins out.
+  // Grow it with zoom — slower than the graph — and sample tighter so it stays a band.
+  const growth = Math.max(1, safe) ** 0.65;
+  const length = Math.hypot(target.x - source.x, target.y - source.y);
+  const steps = Math.min(72, Math.max(36, Math.ceil((length * safe) / 10)));
   for (let i = 0; i <= steps; i += 1) {
     const u = i / steps;
     const delta = u - peak;
@@ -2469,8 +2488,9 @@ function paintEdgePulse(link: SimLink, context: CanvasRenderingContext2D, scale:
     if (amount < 0.06) continue;
     const x = source.x + (target.x - source.x) * u;
     const y = source.y + (target.y - source.y) * u;
-    const reach = (12 + amount * 16) / safe;
-    fillAura(context, x, y, reach * 0.15, reach, mixHex(from, to, u), amount * 0.045);
+    const reach = ((12 + amount * 16) * growth) / safe;
+    const ink = amount * (0.052 + 0.02 * Math.min(growth - 1, 1.5));
+    fillAura(context, x, y, reach * 0.15, reach, mixHex(from, to, u), ink);
   }
 }
 
@@ -2484,16 +2504,16 @@ function paintNodeAura(context: CanvasRenderingContext2D, x: number, y: number, 
   context.globalAlpha = alpha;
   // The filled disc is covered by the node. What remains is the blur spilling past its edge.
   context.shadowColor = rgba(color, 0.95);
-  context.shadowBlur = veil * (16 + breath * 38);
-  context.fillStyle = rgba(color, veil * (0.28 + breath * 0.2));
+  context.shadowBlur = veil * (18 + breath * 42);
+  context.fillStyle = rgba(color, veil * (0.36 + breath * 0.24));
   context.beginPath();
   context.arc(x, y, radius * 0.78, 0, Math.PI * 2);
   context.fill();
   context.restore();
   const ox = Math.sin((now - aura.breathOrigin) / 4200) * 0.7 * breath;
   const oy = Math.sin((now - aura.breathOrigin) / 3500) * 0.6 * breath;
-  fillAura(context, x + ox, y + oy, radius * 0.5, radius + veil * (4 + breath * 9), color, alpha * veil * (0.18 + breath * 0.1));
-  fillAura(context, x - ox, y - oy, radius * 0.85, radius + veil * (11 + drift * 16), color, alpha * veil * (0.07 + drift * 0.05));
+  fillAura(context, x + ox, y + oy, radius * 0.5, radius + veil * (5 + breath * 10), color, alpha * veil * (0.24 + breath * 0.12));
+  fillAura(context, x - ox, y - oy, radius * 0.85, radius + veil * (12 + drift * 17), color, alpha * veil * (0.09 + drift * 0.06));
 }
 
 function fillAura(context: CanvasRenderingContext2D, x: number, y: number, inner: number, outer: number, color: string, amount: number) {
