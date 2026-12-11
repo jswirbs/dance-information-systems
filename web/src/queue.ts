@@ -1,10 +1,48 @@
-import type { Credit, PlaybackRelease, Track, VideoLink } from "../../shared/types";
+import { artistPlayTracks, firstTitledTrackIndex } from "../../shared/playback";
+import type { Credit, EntityType, PlaybackPayload, PlaybackRelease, Track, VideoLink } from "../../shared/types";
 import { titlesMatch } from "../../shared/youtube";
 import type { Playable, PlayingArtist } from "./player";
 
 /** Queue source for one pressing. A different edition does not share the playing session. */
 export function releaseSource(editionId: number): string {
   return `edition:${editionId}`;
+}
+
+/**
+ * What this entity plays from a release.
+ * An appearance keeps the full tracklist's keys, so the release row for that track still matches.
+ */
+export function entityQueue(
+  type: EntityType,
+  entityId: number,
+  payload: Extract<PlaybackPayload, { release: PlaybackRelease }>,
+  albumId = payload.release.id,
+): { items: Playable[]; start: number } {
+  const release = payload.release;
+  const all = playablesFromRelease(release, albumId);
+  if (type === "artist" && payload.lead === false) {
+    const owned = new Set(artistPlayTracks(release, entityId));
+    const items = all.filter((_, index) => {
+      const track = release.tracklist[index];
+      return track != null && owned.has(track);
+    });
+    return { items, start: items.length > 0 ? 0 : -1 };
+  }
+  return { items: all, start: firstTitledTrackIndex(release.tracklist) };
+}
+
+/** Same audible tracks in the same order. Blank heading rows are not part of the program. */
+export function sameQueue(
+  playing: readonly { key: string; videoSrc: string | null; searchQuery: string }[],
+  items: readonly { key: string; videoSrc: string | null; searchQuery: string }[],
+): boolean {
+  const left = playing.filter(canPlay);
+  const right = items.filter(canPlay);
+  return left.length === right.length && left.every((item, index) => item.key === right[index]?.key);
+}
+
+function canPlay(item: { videoSrc: string | null; searchQuery: string }): boolean {
+  return Boolean(item.videoSrc || item.searchQuery);
 }
 
 export function playablesFromRelease(release: PlaybackRelease, albumId = release.id): Playable[] {

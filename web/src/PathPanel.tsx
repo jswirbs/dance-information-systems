@@ -285,8 +285,8 @@ export function PathPanel({
                       thumbUrl={thumbs.get(track.releaseId) ?? null}
                       active={session != null && items[index]?.key === session.trackKey}
                       paused={session != null && items[index]?.key === session.trackKey ? session.paused : true}
-                      busy={resolving === index}
-                      missing={failed.includes(index)}
+                      busy={resolving === items[index]?.key}
+                      missing={items[index] != null && failed.includes(items[index].key)}
                       onOpen={onOpen}
                       onToggle={() => void playAt(index)}
                     />

@@ -29,7 +29,7 @@ export function ReleaseTracks({
       ),
     [editionId, record],
   );
-  const { session, resolving, failed, playAt } = usePlayback(source, items);
+  const { session, resolving, failed, playAt, setPaused } = usePlayback(source, items, `release:${record.id}`);
   useEffect(() => {
     if (record.tracklist.length > 0) warmupYouTube();
   }, [record.tracklist.length]);
@@ -45,9 +45,15 @@ export function ReleaseTracks({
             {playable ? (
               <PlayToggle
                 paused={!showPause}
-                busy={resolving === index}
-                error={failed.includes(index) && !active ? playbackProblemMessage("release", "no_video") : null}
-                onToggle={() => void playAt(index)}
+                busy={resolving === items[index]?.key}
+                error={items[index] != null && failed.includes(items[index].key) && !active ? playbackProblemMessage("release", "no_video") : null}
+                onToggle={() => {
+                  if (session != null && items[index]?.key === session.trackKey) {
+                    setPaused(!session.paused);
+                    return;
+                  }
+                  void playAt(index);
+                }}
               />
             ) : (
               <span className="play-toggle-spacer" />

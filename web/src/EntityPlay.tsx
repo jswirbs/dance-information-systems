@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { artistPlayTracks, firstTitledTrackIndex, playbackProblemMessage, type PlaybackProblem } from "../../shared/playback";
+import { playbackProblemMessage, type PlaybackProblem } from "../../shared/playback";
 import type { EntityDetail, EntityType, PlaybackPayload, PlaybackRelease } from "../../shared/types";
 import { api } from "./api";
 import { PlayToggle } from "./PlayToggle";
 import { warmupYouTube } from "./PathPlayer";
-import { playablesFromRelease, releaseSource } from "./queue";
-import { usePlayer } from "./player";
+import { entityQueue, releaseSource, sameQueue } from "./queue";
+import { usePlayer, type Playable } from "./player";
 
+const EMPTY_QUEUE: Playable[] = [];
 const cache = new Map<string, Promise<PlaybackPayload>>();
 
 function loadPlayback(type: EntityType, id: number): Promise<PlaybackPayload> {
@@ -23,19 +24,6 @@ function loadPlayback(type: EntityType, id: number): Promise<PlaybackPayload> {
 
 function rememberPlayback(type: EntityType, id: number, payload: PlaybackPayload) {
   cache.set(`${type}:${id}`, Promise.resolve(payload));
-}
-
-/** An appearance or remix queues that artist's tracks. A release they lead plays through. */
-function queueFor(
-  type: EntityType,
-  artistId: number,
-  payload: Extract<PlaybackPayload, { release: PlaybackRelease }>,
-): { release: PlaybackRelease; start: number } {
-  if (type === "artist" && payload.lead === false) {
-    const tracks = artistPlayTracks(payload.release, artistId);
-    return { release: { ...payload.release, tracklist: tracks }, start: tracks.length > 0 ? 0 : -1 };
-  }
-  return { release: payload.release, start: firstTitledTrackIndex(payload.release.tracklist) };
 }
 
 function releaseFromDetail(record: EntityDetail): PlaybackRelease {
@@ -95,16 +83,16 @@ export function EntityPlayButton({
 
   const payload = local ?? remote;
   const albumId = type === "release" && record?.type === "release" ? record.id : null;
-  const queued = useMemo(() => (payload && "release" in payload ? queueFor(type, id, payload) : null), [payload, type, id]);
-  const release = queued?.release ?? null;
-  const items = useMemo(
-    () => (release ? playablesFromRelease(release, albumId ?? release.id) : []),
-    [release, albumId],
-  );
+  const queued = useMemo(() => {
+    if (!payload || !("release" in payload)) return null;
+    return entityQueue(type, id, payload, albumId ?? payload.release.id);
+  }, [payload, type, id, albumId]);
+  const items = queued?.items ?? EMPTY_QUEUE;
   const start = queued ? queued.start : -1;
-  const source = type === "release" ? releaseSource(id) : release ? releaseSource(release.id) : null;
+  const releaseId = payload && "release" in payload ? payload.release.id : null;
+  const source = type === "release" ? releaseSource(id) : releaseId != null ? releaseSource(releaseId) : null;
   const anchor = `${type}:${type === "release" ? (albumId ?? id) : id}`;
-  const { setQueue } = player;
+  const { setQueue, setPaused } = player;
 
   useEffect(() => {
     if (!source || start < 0) return;
@@ -116,49 +104,54 @@ export function EntityPlayButton({
   }, [start]);
 
   const session = source != null && player.session?.source === source ? player.session : null;
-  const resolving = source != null && player.activity.resolving?.source === source ? player.activity.resolving.index : null;
+  const resolving = source != null && player.activity.resolving?.source === source ? player.activity.resolving.key : null;
   const failed = source != null ? (player.activity.failed[source] ?? []) : [];
+  const startKey = start >= 0 ? (items[start]?.key ?? null) : null;
+  // The edition is shared by the release and anyone on it. This button is playing only when its own queue is.
+  const owns = session != null && sameQueue(session.queue, items);
 
   let problem: PlaybackProblem | null = null;
   if (missing) problem = "unavailable";
   else if (payload && "error" in payload) problem = "no_release";
-  else if (release && start < 0) problem = "no_tracks";
-  else if (session == null && start >= 0 && failed.includes(start)) problem = "no_video";
+  else if (queued && start < 0) problem = "no_tracks";
+  else if (session == null && startKey != null && failed.includes(startKey)) problem = "no_video";
 
   const error = problem ? playbackProblemMessage(type, problem) : null;
   const retry = problem === "no_video" || problem === "unavailable";
-  const showPause = session != null && !session.paused;
-  const busy = starting || (session == null && resolving === start) || (session != null && resolving === session.index);
+  const showPause = Boolean(owns && session && !session.paused);
+  const busy = starting || (session == null && startKey != null && resolving === startKey) || (owns && resolving === session?.trackKey);
 
   async function toggle() {
     if (problem === "no_release" || problem === "no_tracks") return;
-    const playing = player.session?.source === source ? player.session : null;
-    if (playing && source) {
-      const index = items.findIndex((item) => item.key === playing.trackKey);
-      await player.playAt(source, index >= 0 ? index : playing.index);
+    if (owns && session) {
+      setPaused(!session.paused);
       return;
     }
     setStarting(true);
     try {
-      const next = payload ?? (await loadPlayback(type, id).catch(() => null));
-      if (!next) {
-        setMissing(true);
-        return;
+      let nextItems = start >= 0 ? items : null;
+      let nextStart = start;
+      let nextSource = source;
+      if (!nextItems || !nextSource) {
+        const next = payload ?? (await loadPlayback(type, id).catch(() => null));
+        if (!next) {
+          setMissing(true);
+          return;
+        }
+        if ("error" in next) {
+          setRemote(next);
+          return;
+        }
+        const chosen = entityQueue(type, id, next, albumId ?? next.release.id);
+        if (chosen.start < 0) {
+          setRemote(next);
+          return;
+        }
+        nextItems = chosen.items;
+        nextStart = chosen.start;
+        nextSource = releaseSource(type === "release" ? id : next.release.id);
       }
-      if ("error" in next) {
-        setRemote(next);
-        return;
-      }
-      const chosen = queueFor(type, id, next);
-      if (chosen.start < 0) {
-        setRemote(next);
-        return;
-      }
-      const queue = playablesFromRelease(chosen.release, albumId ?? chosen.release.id);
-      const index = chosen.start;
-      const queueSource = releaseSource(chosen.release.id);
-      setQueue(queueSource, queue, anchor);
-      await player.playAt(queueSource, index);
+      await player.playAt(nextSource, nextStart, nextItems, anchor);
     } finally {
       setStarting(false);
     }

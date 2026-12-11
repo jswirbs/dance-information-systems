@@ -8,7 +8,10 @@ import { ReleaseTracks } from "./ReleaseTracks";
 import { SiteIcon } from "./siteIcons";
 import { IMAGE_REVEAL_MS, bitmapOf, bitmapSlow, requestBitmap, subscribeBitmaps } from "./bitmaps";
 import { isImagePending, reportBrokenImage, subscribeImagePending } from "./images";
+import { holdRevealFit, installRevealFit } from "./revealFit";
 import { useTheme } from "./theme";
+
+installRevealFit();
 
 // The preset's reveal is 3s. A quarter faster, and absolute so a reload doesn't keep shrinking it.
 for (const mode of Object.values(PRESETS["pixels-organic"].modes)) {
@@ -18,28 +21,27 @@ for (const mode of Object.values(PRESETS["pixels-organic"].modes)) {
 
 export function ScrollList({ count, children }: { count: number; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
-  const hasMore = useHasMore(ref, count);
+  const { above, below } = useScrollEdges(ref, count);
   return (
-    <div className={`rows-scroll${hasMore ? " has-more" : ""}`}>
+    <div className="rows-scroll">
       <div className="rows-scroll-body" ref={ref}>
         {children}
       </div>
-      {hasMore && (
-        <div className="rows-more" aria-hidden="true">
-          ↓
-        </div>
-      )}
+      <div className={`rows-fade top${above ? " on" : ""}`} aria-hidden="true" />
+      <div className={`rows-fade bottom${below ? " on" : ""}`} aria-hidden="true" />
     </div>
   );
 }
 
-function useHasMore(ref: RefObject<HTMLElement | null>, itemCount: number) {
-  const [hasMore, setHasMore] = useState(false);
+function useScrollEdges(ref: RefObject<HTMLElement | null>, itemCount: number) {
+  const [edges, setEdges] = useState({ above: false, below: false });
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     const update = () => {
-      setHasMore(el.scrollHeight - el.scrollTop - el.clientHeight > 2);
+      const above = el.scrollTop > 2;
+      const below = el.scrollHeight - el.scrollTop - el.clientHeight > 2;
+      setEdges((current) => (current.above === above && current.below === below ? current : { above, below }));
     };
     update();
     el.addEventListener("scroll", update, { passive: true });
@@ -51,7 +53,7 @@ function useHasMore(ref: RefObject<HTMLElement | null>, itemCount: number) {
       observer.disconnect();
     };
   }, [ref, itemCount]);
-  return hasMore;
+  return edges;
 }
 
 function AliasList({ aliases, onPick }: { aliases: AliasRef[]; onPick: (id: number) => void }) {
@@ -331,6 +333,7 @@ function EntityImage({
         key={url ?? "pending"}
         url={url}
         ready={decoded}
+        boxRef={boxRef}
         onShown={() => url && setShownFor(url)}
       />
     );
@@ -347,16 +350,24 @@ function EntityImage({
 function GeneratingImage({
   url,
   ready,
+  boxRef,
   onShown,
 }: {
   url: string | null;
   ready: boolean;
+  boxRef: RefObject<HTMLElement | null>;
   onShown: () => void;
 }) {
   const { theme, palette } = useTheme();
   const ref = useRef<ImageGenerationHandle>(null);
   const onShownRef = useRef(onShown);
   onShownRef.current = onShown;
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    if (!url || !box) return;
+    // img-fx cover-crops unless this box's --image-fit is applied to that blit.
+    return holdRevealFit(url, box);
+  }, [boxRef, url]);
   useEffect(() => {
     if (!url || !ready) return;
     ref.current?.triggerReveal({ hold: "manual" });

@@ -3,6 +3,7 @@ import type { EntityType } from "../../shared/types";
 import { YouTubePlayer } from "./PathPlayer";
 import { useOverflowTitle } from "./tooltip";
 import { parseOptionalBool, serializeOptionalBool, usePref } from "./prefs";
+import { sameQueue } from "./queue";
 import { resolveYouTubeId } from "./youtubeResolve";
 
 export type PlayerSession = {
@@ -52,8 +53,8 @@ export type Playable = {
 };
 
 type QueueActivity = {
-  resolving: { source: string; index: number } | null;
-  failed: Record<string, number[]>;
+  resolving: { source: string; key: string } | null;
+  failed: Record<string, string[]>;
 };
 
 type PlayerApi = {
@@ -64,7 +65,8 @@ type PlayerApi = {
   setPaused: (paused: boolean) => void;
   stop: (source?: string) => void;
   setQueue: (source: string, items: Playable[], anchor?: string | null) => void;
-  playAt: (source: string, index: number) => Promise<boolean>;
+  /** `queue` is the list this click means. Without it, the last list registered for `source` is used. */
+  playAt: (source: string, index: number, queue?: Playable[], anchor?: string | null) => Promise<boolean>;
   activity: QueueActivity;
 };
 
@@ -95,10 +97,9 @@ export function PlayerProvider({
   const [activity, setActivity] = useState<QueueActivity>({ resolving: null, failed: {} });
   const queues = useRef(new Map<string, Playable[]>());
   const anchors = useRef(new Map<string, string | null>());
-  const queueKeys = useRef(new Map<string, string>());
   const videoCache = useRef(new Map<string, string>());
   const loadToken = useRef(0);
-  const resolvingRef = useRef<{ source: string; index: number } | null>(null);
+  const resolvingRef = useRef<{ source: string; key: string } | null>(null);
 
   const play = useCallback((next: PlayerStart) => {
     setSession({
@@ -132,61 +133,78 @@ export function PlayerProvider({
 
   const setQueue = useCallback((source: string, items: Playable[], anchor?: string | null) => {
     queues.current.set(source, items);
-    if (anchor !== undefined) {
-      const live = sessionRef.current;
-      // Hovering another play button registers its queue immediately. That must not
-      // retarget the entity that already started the session on this source.
-      const owner = live?.source === source ? live.anchor : null;
-      anchors.current.set(source, owner ?? anchor);
-    }
-    const key = items.map((item) => item.key).join("|");
-    const previous = queueKeys.current.get(source);
-    queueKeys.current.set(source, key);
-    if (previous == null || previous === key) return;
-    // The playing session keeps the queue it started with. A list re-registering
-    // under the same source (another edition, an empty path while a fetch is in
-    // flight) must not stop playback or retarget next and previous.
-    setActivity((current) => ({
-      resolving: current.resolving?.source === source ? null : current.resolving,
-      failed: { ...current.failed, [source]: [] },
-    }));
+    if (anchor === undefined) return;
+    const live = sessionRef.current;
+    // Hovering another play button registers its queue immediately. That must not
+    // retarget the entity that already started the session on this source.
+    const owner = live?.source === source ? live.anchor : null;
+    anchors.current.set(source, owner ?? anchor);
   }, []);
 
   const playAt = useCallback(
-    async (source: string, index: number): Promise<boolean> => {
+    async (source: string, index: number, queue?: Playable[], anchor?: string | null): Promise<boolean> => {
       const current = sessionRef.current;
-      if (resolvingRef.current?.source === source && resolvingRef.current.index === index) return false;
-      const requested = queues.current.get(source)?.[index];
-      if (current?.source === source && requested && current.trackKey === requested.key) {
+      const items = queue ?? queues.current.get(source) ?? [];
+      const track = items[index];
+      if (track && resolvingRef.current?.source === source && resolvingRef.current.key === track.key) return false;
+      // Pause when this click is the program already playing. A different program that happens
+      // to be on the same track takes over the queue instead, so next follows the new list.
+      if (current?.source === source && track && current.trackKey === track.key && sameQueue(current.queue, items)) {
         setPaused(!current.paused);
         return true;
       }
-      return loadFrom(source, queues.current.get(source) ?? [], index);
+      if (current?.source === source && track && current.trackKey === track.key) {
+        if (anchor !== undefined) anchors.current.set(source, anchor);
+        const next = items.slice();
+        setSession({
+          ...current,
+          paused: false,
+          index,
+          queue: next,
+          releaseId: track.releaseId,
+          releaseName: track.releaseName,
+          meta: track.meta,
+          canPrev: index > 0,
+          canNext: index < next.length - 1,
+          anchor: anchor !== undefined ? anchor : current.anchor,
+        });
+        return true;
+      }
+      return loadFrom(source, items, index, anchor);
     },
     [setPaused],
   );
 
-  async function loadFrom(source: string, items: Playable[], index: number): Promise<boolean> {
+  async function loadFrom(source: string, items: Playable[], index: number, anchor?: string | null): Promise<boolean> {
     const track = items[index];
     if (!track || (!track.videoSrc && !track.searchQuery)) return false;
-    const owner = anchors.current.get(source) ?? null;
+    const owner = anchor !== undefined ? anchor : (anchors.current.get(source) ?? null);
     const token = ++loadToken.current;
-    resolvingRef.current = { source, index };
-    setActivity((current) => ({ ...current, resolving: { source, index } }));
+    resolvingRef.current = { source, key: track.key };
+    setActivity((current) => ({ ...current, resolving: { source, key: track.key } }));
     const videoId = await resolveCached(track);
     if (token !== loadToken.current) return false;
     resolvingRef.current = null;
-    setActivity((current) => ({ ...current, resolving: null }));
     if (!videoId) {
       setActivity((current) => {
         const failed = current.failed[source] ?? [];
         return {
           resolving: null,
-          failed: { ...current.failed, [source]: failed.includes(index) ? failed : [...failed, index] },
+          failed: { ...current.failed, [source]: failed.includes(track.key) ? failed : [...failed, track.key] },
         };
       });
       return false;
     }
+    setActivity((current) => {
+      const failed = current.failed[source] ?? [];
+      return {
+        resolving: null,
+        failed: failed.includes(track.key)
+          ? { ...current.failed, [source]: failed.filter((key) => key !== track.key) }
+          : current.failed,
+      };
+    });
+    if (anchor !== undefined) anchors.current.set(source, anchor);
     const queue = items.slice();
     play({
       source,
@@ -267,18 +285,19 @@ export function usePlayer(): PlayerApi {
   return value;
 }
 
-export function usePlayback(source: string, items: Playable[]) {
+export function usePlayback(source: string, items: Playable[], anchor?: string | null) {
   const player = usePlayer();
-  const { setQueue } = player;
+  const { setQueue, setPaused } = player;
   useEffect(() => {
-    setQueue(source, items);
-  }, [source, items, setQueue]);
+    setQueue(source, items, anchor);
+  }, [source, items, setQueue, anchor]);
   const session = player.session?.source === source ? player.session : null;
   return {
     session,
-    resolving: player.activity.resolving?.source === source ? player.activity.resolving.index : null,
+    resolving: player.activity.resolving?.source === source ? player.activity.resolving.key : null,
     failed: player.activity.failed[source] ?? [],
-    playAt: (index: number) => player.playAt(source, index),
+    playAt: (index: number) => player.playAt(source, index, items, anchor),
+    setPaused,
   };
 }
 

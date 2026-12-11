@@ -1,5 +1,13 @@
 @import "./theme.css";
 
+@font-face {
+  font-family: "ASIX Founder";
+  src: url("/fonts/ASIX-FOUNDER.otf") format("opentype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   font-family: sans-serif;
 }
@@ -25,6 +33,7 @@ header {
 
 header h1 {
   margin: 0;
+  font-family: "ASIX Founder", sans-serif;
   font-size: 24px;
   font-weight: normal;
 }
@@ -165,18 +174,21 @@ main {
 .rows-scroll { position: relative; margin-top: 12px; }
 .rows-scroll-body { max-height: min(320px, 40vh); overflow-y: auto; }
 .rows-scroll .rows { margin: 0; }
-.rows-more {
+.rows-fade {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 0;
-  height: 36px;
-  display: grid;
-  align-items: end;
-  justify-content: center;
+  height: 28px;
   pointer-events: none;
+  opacity: 0;
   background: var(--scrim);
-  line-height: 1;
+}
+/* Same scrim as the bottom edge, flipped so the solid side sits against the top. */
+.rows-fade.top { top: 0; transform: scaleY(-1); }
+.rows-fade.bottom { bottom: 0; }
+.rows-fade.on { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .rows-fade { transition: opacity 250ms ease; }
 }
 
 .hits > li > button, .rows > li > button, .chip button, .toggle button {
@@ -216,7 +228,8 @@ main {
 .related-rows .row-copy { position: relative; flex: 1; min-width: 0; }
 .related-rows strong { min-width: 0; font-weight: normal; }
 .related-rows > li > button {
-  align-items: flex-start;
+  /* The accent tracks the text column. Stretch it so a short label still meets the cover, then grows with the copy. */
+  align-items: stretch;
   /* 3px bar, then the same 8px gap before the cover. */
   padding-left: 11px;
 }
@@ -566,12 +579,14 @@ main {
 }
 
 .thumb {
+  --image-fit: contain;
   width: 36px;
   height: 36px;
   flex: none;
   display: block;
 }
 .detail-image {
+  --image-fit: contain;
   position: relative;
   width: 72px;
   height: 72px;
@@ -624,7 +639,7 @@ main {
 .detail-image > img {
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: var(--image-fit, contain);
   display: block;
 }
 .thumb > .placeholder,

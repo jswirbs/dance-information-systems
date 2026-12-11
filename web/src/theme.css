@@ -15,7 +15,7 @@
   --track: rgb(0 0 0 / 0.2);
   --shadow: 0 4px 16px rgb(0 0 0 / 0.2);
   --shadow-up: 0 -2px 8px rgb(0 0 0 / 0.2);
-  --scrim: linear-gradient(to bottom, rgb(255 255 255 / 0), var(--bg) 68%);
+  --scrim: linear-gradient(to bottom, rgb(255 255 255 / 0), var(--bg));
   --node-artist: #8c3d2f;
   --node-label: #2a8860;
   --node-release: #2c4e7a;
@@ -33,7 +33,7 @@
   --track: rgb(255 255 255 / 0.2);
   --shadow: 0 4px 16px rgb(255 255 255 / 0.2);
   --shadow-up: 0 -2px 8px rgb(255 255 255 / 0.2);
-  --scrim: linear-gradient(to bottom, rgb(0 0 0 / 0), var(--bg) 68%);
+  --scrim: linear-gradient(to bottom, rgb(0 0 0 / 0), var(--bg));
   --node-artist: #73c2d0;
   --node-label: #d5779f;
   --node-release: #d3b185;
